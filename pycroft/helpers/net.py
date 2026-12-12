@@ -6,6 +6,7 @@ pycroft.helpers.net
 ~~~~~~~~~~~~~~~~~~~
 """
 
+import ipaddress
 import re
 import typing as t
 
@@ -88,8 +89,14 @@ sep1, sep2, sep3
     The one, two or three byte separator char or None
 """
 
-#: regex matching (not necessarily valid) ip addresses
-ip_regex = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+def is_ip_address(value: str) -> bool:
+    """Whether `value` is a valid IPv4 or IPv6 address (without a zone like ``%eth0``)"""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return "%" not in value
 
 
 number_re = re.compile(r"[0-9]+")

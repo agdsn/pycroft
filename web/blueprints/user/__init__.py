@@ -48,7 +48,7 @@ from pycroft.exc import PycroftException
 from pycroft.helpers import utc
 from pycroft.helpers.i18n import gettext, deferred_gettext
 from pycroft.helpers.interval import closed, closedopen, starting_from
-from pycroft.helpers.net import ip_regex, mac_regex
+from pycroft.helpers.net import is_ip_address, mac_regex
 from pycroft.lib.facilities import get_room
 from pycroft.lib.logging import log_user_event
 from pycroft.lib.membership import (
@@ -267,7 +267,7 @@ def json_search() -> ResponseReturnValue:
         query = g("query")
     except TypeError, ValueError:
         return abort(400)
-    ip_invalid = ip_address and not re.match(ip_regex, ip_address)
+    ip_invalid = ip_address and not is_ip_address(ip_address)
     mac_invalid = mac and not re.match(mac_regex, mac)
     if ip_invalid or mac_invalid:
         return abort(400)

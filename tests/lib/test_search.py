@@ -4,11 +4,13 @@
 import datetime
 
 import pytest
+from netaddr import IPAddress, IPNetwork
 from sqlalchemy.orm import Session
 
 from pycroft.helpers.interval import single
 from pycroft.lib.search import user_search_query
 from pycroft.model.user import User, PropertyGroup
+from pycroft.model.user_network import UserNetwork
 from tests.factories import UserFactory, PropertyGroupFactory, MembershipFactory
 
 
@@ -89,3 +91,47 @@ class TestUser:
 
     def test_property_group_search(self, group, user):
         assert s(property_group_id=group.id) == [user]
+
+
+@pytest.mark.usefixtures("session")
+class TestSearchByIP:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def legacy_user(cls, class_session) -> User:
+        return UserFactory.create(with_host=True)
+
+    @pytest.fixture(scope="class", autouse=True)
+    @classmethod
+    def nat_user(cls, class_session) -> User:
+        user = UserFactory.create(room__central_nat=True)
+        for i in (5, 6):
+            class_session.add(
+                UserNetwork(
+                    user=user,
+                    room=user.room if i == 5 else None,
+                    public_ipv4=IPAddress(f"192.0.2.{i}"),
+                    public_ipv6_prefix=IPNetwork(f"2001:db8:0:{i}::/64"),
+                    private_ipv4_prefix=IPNetwork(f"100.64.{i}.0/24"),
+                )
+            )
+        class_session.flush()
+        return user
+
+    @pytest.mark.parametrize("field", ["ip_address", "query"])
+    def test_host(self, legacy_user, field):
+        ip = legacy_user.hosts[0].interfaces[0].ips[0]
+        assert s(**{field: str(ip.address)}) == [legacy_user]
+
+    @pytest.mark.parametrize("field", ["ip_address", "query"])
+    @pytest.mark.parametrize("ip", ["192.0.2.5", "192.0.2.6"])
+    def test_user_network(self, nat_user, field, ip):
+        assert s(**{field: ip}) == [nat_user]
+
+    @pytest.mark.parametrize("field", ["ip_address", "query"])
+    def test_user_network_ipv6(self, nat_user, field):
+        assert s(**{field: "2001:db8:0:5::123"}) == [nat_user]
+        assert s(**{field: "2001:db8:0:7::123"}) == []
+
+    @pytest.mark.parametrize("ip", ["192.0.2.7", "100.64.5.1"])
+    def test_unknown_or_private(self, ip):
+        assert s(ip_address=ip) == []

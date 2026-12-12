@@ -21,6 +21,7 @@ from pycroft.lib.finance import estimate_balance, get_last_import_date
 from pycroft.lib.mpsk_client import mpsk_edit, mpsk_client_create, mpsk_delete
 from pycroft.lib.host import change_mac, host_create, interface_create, host_edit
 from pycroft.lib.net import SubnetFullException
+from pycroft.lib.search import user_has_ip
 from pycroft.lib.swdd import get_swdd_person_id, get_relevant_tenancies, get_first_tenancy_with_room
 from pycroft.lib.task import cancel_task
 from pycroft.lib.user import (
@@ -304,26 +305,23 @@ api.add_resource(AuthenticationResource, "/user/authenticate")
 class UserByIPResource(Resource):
     @use_kwargs(
         {
-            "ipv4": fields.IP(required=True, data_key="ip"),  # type: ignore[no-untyped-call]
+            "ip": fields.IP(required=True),  # type: ignore[no-untyped-call]
         },
         location="query",
     )
-    def get(self, ipv4: IPv4Address | IPv6Address) -> ResponseReturnValue:
+    def get(self, ip: IPv4Address | IPv6Address) -> ResponseReturnValue:
         user = (
             session.session.scalars(
                 select(User)
-                .join(Host)
-                .join(Interface)
-                .join(IP)
-                .where(IP.address == ipv4)
+                .where(user_has_ip(ip))
                 .options(
                     # multi-valued, but effectively one-valued:
                     # a user has only one IP (except in rare cases) → joinedload
-                    joinedload(User.hosts, innerjoin=True)
-                    .joinedload(Host.interfaces, innerjoin=True)
-                    .joinedload(Interface.ips, innerjoin=True),
+                    # no inner joins: with central NAT, there are no hosts,
+                    # and the owner of a network does not need to have a room
+                    joinedload(User.hosts).joinedload(Host.interfaces).joinedload(Interface.ips),
                     # single-valued → joinedload
-                    joinedload(User.room, innerjoin=True).joinedload(Room.building, innerjoin=True),
+                    joinedload(User.room).joinedload(Room.building),
                     # 1 account, but many splits
                     joinedload(User.account, innerjoin=True)
                     # many splits → load afterwards with `select/where/in`
@@ -338,7 +336,7 @@ class UserByIPResource(Resource):
         )
 
         if user is None:
-            abort(404, message=f"IP {ipv4} is not related to a user")
+            abort(404, message=f"IP {ip} is not related to a user")
         return generate_user_data(user)
 
 
@@ -539,6 +537,9 @@ class ActivateNetworkAccessResource(Resource):
 
         if not user.has_property("network_access"):
             abort(403, message="User has no network access.")
+
+        if user.room.central_nat:
+            abort(412, message="Room uses central NAT, no activation needed.")
 
         interfaces = Interface.q.join(Host).filter(Host.owner_id == user.id).all()
         if len(interfaces) > 0:
