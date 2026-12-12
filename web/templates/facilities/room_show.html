@@ -55,6 +55,21 @@
                     <dd>{{ room.address }}</dd>
                     <dt>VO Nummer</dt>
                     <dd><code>{{ room.swdd_vo_suchname }}</code></dd>
+                    <dt>Zentrales NAT</dt>
+                    <dd>{{ misc.yes_no_formatter(room.central_nat) }}</dd>
+                    {% if room.central_nat %}
+                    <dt>I-SID</dt>
+                    <dd><code>{{ room.isid }}</code></dd>
+                    <dt>Nutzernetz</dt>
+                    <dd>
+                        {% if room.user_network %}
+                        <code>{{ room.user_network.public_ipv4 }}</code>
+                        (<a href="{{ url_for('user.user_show', user_id=room.user_network.user_id, _anchor='network') }}">{{ room.user_network.user.name }}</a>)
+                        {% else %}
+                        –
+                        {% endif %}
+                    </dd>
+                    {% endif %}
                 </dl>
             </div>
             {% if room.inhabitable -%}

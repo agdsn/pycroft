@@ -100,7 +100,9 @@ class PortTable(BootstrapTable):
 
     switchport_name = Column("Name", width=2, col_args={"data-sorter": "table.sortPort"})
     patchport_name = Column("→ Patchport", width=2, col_args={"data-sorter": "table.sortPatchPort"})
-    room = LinkColumn("→ Raum", width=10)
+    room = LinkColumn("→ Raum", width=8)
+    central_nat = Column("Zentrales NAT", width=1, formatter="table.booleanFormatter", escape=False)
+    isid = Column("I-SID", width=1)
     edit_link = BtnColumn("Editieren", hide_if=no_inf_change)
     delete_link = BtnColumn("Löschen", hide_if=no_inf_change)
 
@@ -125,6 +127,8 @@ class PortRow(BaseModel):
     switchport_name: str
     patchport_name: str | None = None
     room: LinkColResponse | None = None
+    central_nat: bool
+    isid: int | None = None
     edit_link: BtnColResponse
     delete_link: BtnColResponse
 

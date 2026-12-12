@@ -100,6 +100,25 @@ class TestHostEdit:
                 },
             )
 
+    def test_move_to_central_nat_room(self, session, client, host, url):
+        room = f.RoomFactory(central_nat=True)
+        session.flush()
+        old_room = host.room
+        with client.flashes_message("zentralem NAT können keine Hosts enthalten", category="error"):
+            client.assert_url_ok(
+                url(host.id),
+                method="POST",
+                data={
+                    "owner_id": host.owner.id,
+                    "name": host.name,
+                    "building": room.building.id,
+                    "level": room.level,
+                    "room_number": room.number,
+                },
+            )
+        session.refresh(host)
+        assert host.room == old_room
+
     def test_post_with_invalid_data(self, client, host, url):
         client.assert_url_ok(
             url(host.id),

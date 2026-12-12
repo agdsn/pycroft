@@ -8,6 +8,7 @@ from flask import url_for
 from netaddr import IPAddress, IPNetwork
 from sqlalchemy.orm import Session
 
+from pycroft.model.user import User
 from pycroft.model.user_network import UserNetwork, IPPool, IPPoolType
 from tests import factories as f
 from tests.assertions import assert_one
@@ -282,6 +283,38 @@ class TestIPPoolDelete:
 
 
 @pytest.mark.usefixtures("admin_logged_in", "session")
+@pytest.mark.parametrize("central_nat", [True, False])
+def test_switch_port_table(client: TestClient, session, central_nat):
+    patch_port = f.PatchPortFactory(patched=True, room__central_nat=central_nat)
+    session.flush()
+    port = patch_port.switch_port
+    response = client.assert_url_ok(
+        url_for("infrastructure.switch_show_json", switch_id=port.switch_id)
+    )
+    item = next(i for i in response.json["items"] if i["switchport_name"] == port.name)
+    assert item["central_nat"] is central_nat
+    assert item["isid"] == (patch_port.room.isid if central_nat else None)
+
+
+@pytest.fixture
+def ip_pools(session: Session) -> list[IPPool]:
+    pools = [
+        IPPool(
+            type="public_ipv4",
+            prefix=IPNetwork("141.30.30.0/29"),
+            slice_length=32,
+            lower_offset=1,
+            upper_offset=1,
+        ),
+        IPPool(type="public_ipv6", prefix=IPNetwork("2a02:2121:2131::/62"), slice_length=64),
+        IPPool(type="private_ipv4", prefix=IPNetwork("100.64.0.0/22"), slice_length=24),
+    ]
+    session.add_all(pools)
+    session.flush()
+    return pools
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session")
 class TestIPPoolTabs:
     def test_one_table_per_type(self, client: TestClient):
         response = client.assert_url_ok(url_for("infrastructure.ip_pools"))
@@ -304,3 +337,96 @@ class TestIPPoolTabs:
         )
         selected = re.findall(r"<option[^>]*\bselected\b[^>]*>", response.data.decode())
         assert any('value="public_ipv6"' in option for option in selected)
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools")
+class TestRoomEditCentralNat:
+    @pytest.fixture
+    def resident(self, session) -> User:
+        user = f.UserFactory()
+        f.HostFactory(owner=user, room=user.room)
+        session.flush()
+        return user
+
+    @staticmethod
+    def form_data(room) -> dict[str, str]:
+        return {"number": room.number, "inhabitable": "y"} | {
+            f"address_{k}": getattr(room.address, k) or ""
+            for k in ("street", "number", "addition", "zip_code", "city", "state", "country")
+        }
+
+    def post(self, client: TestClient, room, **kw) -> None:
+        client.assert_url_redirects(
+            url_for("facilities.room_edit", room_id=room.id),
+            method="POST",
+            data=self.form_data(room) | kw,
+        )
+
+    def test_notice(self, client: TestClient, session, resident):
+        url = url_for("facilities.room_edit", room_id=resident.room.id)
+        with client.flashes_message("bekommt .* ein Netz.*Hosts werden .*gelöscht", "info"):
+            client.assert_url_ok(url)
+
+    @pytest.mark.parametrize("central_nat", [True, False])
+    def test_empty_room(self, client: TestClient, session, central_nat):
+        """Nobody is affected, so there is no notice."""
+        room = f.RoomFactory(central_nat=central_nat)
+        session.flush()
+        url = url_for("facilities.room_edit", room_id=room.id)
+        body = client.assert_url_ok(url).data.decode()
+        assert "Wird zentrales NAT" not in body
+        self.post(client, room, **({} if central_nat else {"central_nat": "y"}))
+        session.refresh(room)
+        assert room.central_nat is not central_nat
+
+    def test_enable_with_hosts_of_someone_else(self, client: TestClient, session, resident):
+        room = resident.room
+        foreign = f.HostFactory(room=room, name="fremder-host")
+        session.flush()
+        url = url_for("facilities.room_edit", room_id=room.id)
+        client.assert_url_ok(url)
+        with client.flashes_message(f"fremder-host .{foreign.owner.name}", "error"):
+            client.assert_url_ok(
+                url, method="POST", data=self.form_data(room) | {"central_nat": "y"}
+            )
+        session.refresh(room)
+        session.refresh(resident)
+        assert not room.central_nat
+        assert_one(resident.hosts)
+
+    def test_enable_and_disable(self, client: TestClient, session, resident):
+        room = resident.room
+        self.post(client, room, central_nat="y")
+        session.refresh(resident)
+        session.refresh(room)
+        assert room.central_nat
+        assert resident.hosts == []
+        network = assert_one(resident.networks)
+        assert network.room == room
+
+        with client.flashes_message(f"{network.public_ipv4}.*gelöscht", "info"):
+            client.assert_url_ok(url_for("facilities.room_edit", room_id=room.id))
+        response = client.assert_url_ok(url_for("facilities.room_show", room_id=room.id))
+        for text in (str(room.isid), str(network.public_ipv4)):
+            assert text in response.data.decode()
+
+        self.post(client, room)
+        session.refresh(resident)
+        session.refresh(room)
+        assert not room.central_nat
+        assert resident.networks == []
+
+    def test_enable_with_two_residents(self, client: TestClient, session, resident):
+        room = resident.room
+        f.UserFactory(room=room)
+        session.flush()
+        data = self.form_data(room) | {"central_nat": "y"}
+        with (
+            client.renders_template("generic_form.html"),
+            client.flashes_message("höchstens einem Bewohner", "error"),
+        ):
+            client.assert_url_ok(
+                url_for("facilities.room_edit", room_id=room.id), method="POST", data=data
+            )
+        session.refresh(room)
+        assert not room.central_nat

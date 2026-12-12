@@ -186,6 +186,10 @@ def switch_show_json(switch_id: int) -> ResponseValue:
                 )
                 if port.patch_port
                 else None,
+                central_nat=bool(port.patch_port and port.patch_port.room.central_nat),
+                isid=port.patch_port.room.isid
+                if port.patch_port and port.patch_port.room.central_nat
+                else None,
                 edit_link=BtnColResponse(
                     href=url_for(
                         ".switch_port_edit",
