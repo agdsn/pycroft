@@ -1,7 +1,9 @@
+import logging
 import typing as t
 
 
 from pycroft.lib.mail import MemberRequestPendingTemplate
+from pycroft.lib.user_network import IPPoolExhaustedException
 from pycroft.model.session import with_transaction
 from pycroft.model.user import (
     User,
@@ -10,6 +12,8 @@ from pycroft.model.user import (
 
 from .member_request import finish_member_request
 from .mail import user_send_mail
+
+logger = logging.getLogger(__name__)
 
 
 @with_transaction
@@ -37,18 +41,24 @@ def confirm_mail_address(
         mr.email_confirmed = True
         mr.email_confirmation_key = None
 
-        reg_result: t.Literal["account_created", "request_pending"]
+        reg_result: t.Literal["account_created", "request_pending"] = "request_pending"
         if (
             mr.swdd_person_id is not None
             and mr.room is not None
             and mr.previous_dorm is None
             and mr.is_adult
         ):
-            finish_member_request(mr, None)
-            reg_result = "account_created"
-        else:
+            try:
+                finish_member_request(mr, None)
+            except IPPoolExhaustedException:
+                # The mail address is confirmed nevertheless.
+                # An admin can finish the request as soon as there are free addresses.
+                logger.exception("Could not finish member request %s automatically", mr.id)
+            else:
+                reg_result = "account_created"
+
+        if reg_result == "request_pending":
             user_send_mail(mr, MemberRequestPendingTemplate(is_adult=mr.is_adult))
-            reg_result = "request_pending"
 
         return "pre_member", reg_result
     elif mr is None:

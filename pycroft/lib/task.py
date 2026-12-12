@@ -94,7 +94,9 @@ class UserMoveOutTaskImpl(UserTaskImpl[UserMoveOutParams]):
     def _execute(self, task: UserTask, parameters: UserMoveOutParams) -> None:
         from pycroft.lib import user as lib_user
 
-        if task.user.room is None:
+        # A user without a room might have been moved out early, e.g. because someone else moved
+        # into their central NAT room.  The membership still has to end.
+        if task.user.room is None and not parameters.end_membership:
             self.errors.append("Tried to move out user, but user was not living in a dormitory")
             return
 
@@ -118,10 +120,6 @@ class UserMoveTaskImpl(UserTaskImpl[UserMoveParams]):
         from pycroft.lib import user as lib_user
         from pycroft.lib.facilities import get_room
 
-        if task.user.room is None:
-            self.errors.append("Tried to move in user, but user was already living in a dormitory.")
-            return
-
         room = get_room(
             room_number=parameters.room_number,
             level=parameters.level,
@@ -130,6 +128,25 @@ class UserMoveTaskImpl(UserTaskImpl[UserMoveParams]):
 
         if room is None:
             self.errors.append("Tried to move user, but target room did not exist.")
+            return
+
+        if task.user.room is None:
+            if not task.user.has_property("member"):
+                self.errors.append("Tried to move user, but user moved out and is not a member.")
+                return
+            # moved out in the meantime, e.g. because someone else moved into their
+            # central NAT room
+            lib_user.move_in(
+                user=task.user,
+                building_id=room.building.id,
+                level=room.level,
+                room_number=room.number,
+                mac=None,
+                processor=task.creator,
+                begin_membership=False,
+                comment=parameters.comment,
+            )
+            self.new_status = TaskStatus.EXECUTED
             return
 
         lib_user.move(
