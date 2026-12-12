@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from pycroft.helpers.i18n import deferred_gettext
 from pycroft.helpers.net import port_name_sort_key
 from pycroft.lib.logging import log_user_event
+from pycroft.lib.user_network import CentralNatRoomException
 from pycroft.lib.net import get_subnets_for_room, get_free_ip, delete_ip
 from pycroft.model.facilities import Room
 from pycroft.model.host import Interface, IP, Host, SwitchPort
@@ -48,6 +49,11 @@ def generate_hostname(ip_address: netaddr.IPAddress) -> str:
 
 @with_transaction
 def host_create(owner: User, room: Room, name: str | None, processor: User) -> Host:
+    """
+    :raises CentralNatRoomException: if the room uses central NAT
+    """
+    if room.central_nat:
+        raise CentralNatRoomException(room)
     host = Host(name=name, owner_id=owner.id, room=room)
 
     session.add(host)
@@ -95,7 +101,10 @@ def migrate_host(session: Session, host: Host, new_room: Room, processor: User) 
     :param new_room: new room of the host
     :param processor: User processing the migration
     :return:
+    :raises CentralNatRoomException: if the new room uses central NAT (except for switches)
     """
+    if new_room.central_nat and not host.switch:
+        raise CentralNatRoomException(new_room)
     old_room = host.room
     host.room = new_room
 
