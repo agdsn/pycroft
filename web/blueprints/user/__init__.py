@@ -125,6 +125,7 @@ from web.blueprints.user.forms import (
     UserNetworkCreateForm,
     UserNetworkEditForm,
     UserMoveInForm,
+    central_nat_residents_notice,
     PreMemberEditForm,
     PreMemberDenyForm,
     PreMemberMergeForm,
@@ -774,6 +775,7 @@ def create_non_resident() -> ResponseReturnValue:
 def move(user_id: int) -> ResponseReturnValue:
     user = get_user_or_404(user_id)
     form = UserMoveForm()
+    form.user = user
 
     def default_response(refill_form_data: bool = False) -> ResponseReturnValue:
         if not form.is_submitted() or refill_form_data:
@@ -1357,6 +1359,7 @@ def move_out(user_id: int) -> ResponseReturnValue:
 def move_in(user_id: int) -> ResponseReturnValue:
     form = UserMoveInForm()
     user = get_user_or_404(user_id)
+    form.user = user
 
     def default_response() -> ResponseReturnValue:
         return (
@@ -1549,12 +1552,28 @@ def member_request_delete(pre_member_id: int) -> ResponseReturnValue:
     )
 
 
-@bp.route("member-request/<int:pre_member_id>/finish")
+@bp.route("member-request/<int:pre_member_id>/finish", methods=["GET", "POST"])
 @access.require("user_change")
 def member_request_finish(pre_member_id: int) -> ResponseReturnValue:
     prm = get_pre_member_or_404(pre_member_id)
 
-    default_response = redirect(url_for(".member_request_edit", pre_member_id=prm.id))
+    edit_url = url_for(".member_request_edit", pre_member_id=prm.id)
+    default_response = redirect(edit_url)
+
+    if notice := central_nat_residents_notice(prm.room):
+        form = FlaskForm()
+        if not form.validate_on_submit():
+            flash(notice, "warning")
+            return render_template(
+                "generic_form.html",
+                page_title=f"Mitgliedschaftsanfrage von {prm.name} abschließen",
+                form_args={
+                    "form": form,
+                    "cancel_to": edit_url,
+                    "submit_text": "Trotzdem abschließen",
+                    "actions_offset": 0,
+                },
+            )
 
     with abort_on_error(default_response), session.session.begin_nested():
         user = finish_member_request(prm, processor=current_user, ignore_similar_name=True)
@@ -1606,6 +1625,7 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
     )
     form.merge_birthdate.label.text = f"Geburtsdatum: {user.birthdate} ➡ {prm.birthdate}"
 
+    notice = None
     if prm.room is None or prm.room == user.room:
         form.merge_room.render_kw = {"disabled": True}
     else:
@@ -1614,8 +1634,28 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
             prm.room.short_name if prm.room else None,
             prm.move_in_date.isoformat() if prm.move_in_date is not None else "Sofort",
         )
+        notice = central_nat_residents_notice(prm.room, user)
 
-    if form.validate_on_submit():
+    def default_response() -> ResponseReturnValue:
+        if notice:
+            flash(notice, "warning")
+        form_args = {
+            "form": form,
+            "cancel_to": url_for(".member_request_edit", pre_member_id=pre_member_id),
+            "submit_text": "Zusammenführen",
+            "form_render_mode": "basic",
+            "field_render_mode": "basic",
+        }
+        return render_template(
+            "generic_form.html",
+            page_title="Mitgliedschaftsanfrage zusammenführen",
+            form_args=form_args,
+        )
+
+    if not form.validate_on_submit():
+        return default_response()
+
+    with abort_on_error(default_response), session.session.begin_nested():
         lib.user.merge_member_request(
             user,
             prm,
@@ -1627,24 +1667,11 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
             form.merge_birthdate.data,
             processor=current_user,
         )
+    session.session.commit()
 
-        session.session.commit()
+    send_member_request_merged_email(prm, user, form.merge_password.data)
 
-        send_member_request_merged_email(prm, user, form.merge_password.data)
-
-        return redirect(url_for(".user_show", user_id=user.id))
-
-    form_args = {
-        "form": form,
-        "cancel_to": url_for(".member_request_edit", pre_member_id=prm.id),
-        "submit_text": "Zusammenführen",
-        "form_render_mode": "basic",
-        "field_render_mode": "basic",
-    }
-
-    return render_template(
-        "generic_form.html", page_title="Mitgliedschaftsanfrage zusammenführen", form_args=form_args
-    )
+    return redirect(url_for(".user_show", user_id=user.id))
 
 
 @bp.route("json/member-requests")

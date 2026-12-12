@@ -31,6 +31,7 @@ from wtforms_widgets.fields.validators import OptionalIf, MacAddress
 
 from pycroft.helpers import utc
 from pycroft.lib.user import find_similar_users
+from pycroft.lib.user_network import get_network_in
 from pycroft.model.address import Address
 from pycroft.model.facilities import Room
 from pycroft.model.user import PropertyGroup, User
@@ -151,6 +152,55 @@ class UniqueEmail:
         )
 
 
+def central_nat_residents_notice(room: Room | None, user: User | None = None) -> Markup | None:
+    """Notice that `user` moving into `room` will affect other users, if it does.
+
+    Only one user can live in a central NAT room, so moving in moves out the previous
+    residents (see :func:`pycroft.lib.user.lifecycle._move_out_other_residents`).
+    A network of someone living elsewhere is deleted
+    (see :func:`pycroft.lib.user_network.ensure_user_network`).
+
+    :param user: The user moving in, if they already exist
+    """
+    if room is None or not room.central_nat:
+        return None
+    residents = [u for u in session.scalars(select(User).filter_by(room=room)) if u != user]
+    network = get_network_in(session, room)
+
+    def link(u: User) -> str:
+        return (
+            f"""<a target="_blank" href="{url_for("user.user_show", user_id=u.id)}">"""
+            f"{escape(u.name)}</a>"
+        )
+
+    notices = []
+    if residents:
+        notices.append(
+            f"In diesem Zimmer wohnt bereits {', '.join(link(u) for u in residents)}."
+            "<br/>Bisherige Bewohner werden beim Einzug automatisch ausgezogen."
+            " Ihre Mitgliedschaft bleibt bestehen; sie werden per E-Mail"
+            " an eine mögliche Kündigung erinnert."
+        )
+    if network is not None and network.user not in (user, *residents):
+        notices.append(
+            f"In diesem Zimmer ist das Netz {network.public_ipv4} von {link(network.user)} aktiv."
+            " Es wird beim Einzug gelöscht."
+        )
+    return Markup("Zentrales NAT: " + "<br/>".join(notices)) if notices else None
+
+
+def validate_central_nat_residents(form: UserMoveForm | UserCreateForm) -> None:
+    """Show the :func:`central_nat_residents_notice` for the selected room.
+
+    It has to be confirmed via the “do it anyway” checkbox.
+    """
+    if form.force.data:
+        return
+    user = form.user if isinstance(form, UserMoveForm) else None
+    if notice := central_nat_residents_notice(UniqueName().try_get_room(form), user):
+        raise ValidationError(Markup(f"{confirmable_div(form.force.name)}* {notice}</div>"))
+
+
 class UserSearchForm(Form):
     id = TextField("Nutzer-ID")
     name = TextField("Name")
@@ -198,6 +248,9 @@ class UserEditAddressForm(CreateAddressForm):
 
 
 class UserMoveForm(SelectRoomForm):
+    #: The user to be moved
+    user: User | None = None
+
     comment = TextAreaField(
         "Kommentar",
         description="Wenn gegeben Referenz zum Ticket",
@@ -211,6 +264,11 @@ class UserMoveForm(SelectRoomForm):
         description="Optional. In UTC angeben.",
         render_kw={"placeholder": "hh:mm"},
     )
+
+    force = ConfirmCheckboxField("* Hinweise ignorieren")
+
+    def validate_room_number(self, field: Field) -> None:
+        validate_central_nat_residents(self)
 
     def get_execution_time(self, now: DateTimeTz) -> DateTimeTz:
         if self.now.data:
@@ -246,6 +304,9 @@ class UserCreateForm(UserBaseDataForm, SelectRoomForm):
     force = ConfirmCheckboxField("* Hinweise ignorieren")
 
     _order = ("name", "building", "level", "room_number")
+
+    def validate_room_number(self, field: Field) -> None:
+        validate_central_nat_residents(self)
 
 
 class NonResidentUserCreateForm(UserBaseDataForm, CreateAddressForm):

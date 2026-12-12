@@ -2,13 +2,17 @@
 #  This file is part of the Pycroft project and licensed under the terms of
 #  the Apache License, Version 2.0. See the LICENSE file for details
 import re
+import typing as t
+from datetime import date
 
 import pytest
 from flask import url_for
 from netaddr import IPAddress, IPNetwork
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from pycroft.model.user import User
+from pycroft.lib.mail import MailConfig, _config_var
+from pycroft.model.user import PreMember, User
 from pycroft.model.user_network import UserNetwork, IPPool, IPPoolType
 from tests import factories as f
 from tests.assertions import assert_one
@@ -670,6 +674,37 @@ class TestIPPoolTabs:
         assert any('value="public_ipv6"' in option for option in selected)
 
 
+@pytest.fixture
+def nat_room_resident(session: Session) -> User:
+    resident = f.UserFactory(room=f.RoomFactory(central_nat=True))
+    session.flush()
+    return resident
+
+
+@pytest.fixture
+def no_mails(monkeypatch) -> t.Iterator[None]:
+    """Render mails, but do not send them."""
+
+    class TaskStub:
+        @staticmethod
+        def delay(mails):
+            pass
+
+    monkeypatch.setattr("pycroft.lib.user.mail.send_mails_async", TaskStub)
+    token = _config_var.set(
+        MailConfig(
+            mail_envelope_from="noreply@agdsn.de",
+            mail_from="noreply@agdsn.de",
+            mail_reply_to="support@agdsn.de",
+            smtp_host="agdsn.de",
+            smtp_user="pycroft",
+            smtp_password="password",
+        )
+    )
+    yield
+    _config_var.reset(token)
+
+
 def room_data(room, **kw) -> dict:
     return {
         "building": room.building.id,
@@ -678,6 +713,267 @@ def room_data(room, **kw) -> dict:
         "now": "y",
         **kw,
     }
+
+
+def assert_notice(response, resident: User) -> None:
+    body = response.data.decode()
+    assert "Zentrales NAT: In diesem Zimmer wohnt bereits" in body
+    assert url_for("user.user_show", user_id=resident.id) in body
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools", "no_mails", "config")
+class TestCentralNatResidentNotice:
+    def test_move_shows_notice(self, client: TestClient, session, nat_room_resident):
+        room = nat_room_resident.room
+        user = f.UserFactory()
+        response = client.assert_url_ok(
+            url_for("user.move", user_id=user.id), method="POST", data=room_data(room)
+        )
+        assert_notice(response, nat_room_resident)
+        session.refresh(nat_room_resident)
+        assert nat_room_resident.room == room
+
+    def test_move_confirmed(self, client: TestClient, session, nat_room_resident):
+        room = nat_room_resident.room
+        user = f.UserFactory()
+        with client.flashes_message("Benutzer umgezogen", "success"):
+            client.assert_url_redirects(
+                url_for("user.move", user_id=user.id),
+                method="POST",
+                data=room_data(room, force="y"),
+            )
+        session.refresh(nat_room_resident)
+        session.refresh(user)
+        assert nat_room_resident.room is None
+        assert user.room == room
+
+    def test_move_in_shows_notice(self, client: TestClient, session, nat_room_resident):
+        room = nat_room_resident.room
+        user = f.UserFactory(without_room=True)
+        response = client.assert_url_response_code(
+            url_for("user.move_in", user_id=user.id), code=400, method="POST", data=room_data(room)
+        )
+        assert_notice(response, nat_room_resident)
+
+    def test_move_in_confirmed(self, client: TestClient, session, nat_room_resident):
+        room = nat_room_resident.room
+        user = f.UserFactory(without_room=True)
+        with client.flashes_message("Benutzer eingezogen", "success"):
+            client.assert_url_redirects(
+                url_for("user.move_in", user_id=user.id),
+                method="POST",
+                data=room_data(room, force="y", comment="ticket#4711"),
+            )
+        session.refresh(nat_room_resident)
+        assert nat_room_resident.room is None
+        session.refresh(user)
+        assert_one([e for e in user.log_entries if "ticket#4711" in e.message])
+
+    def test_network_of_non_resident(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        network = add_network(session, 1)
+        network.room = room
+        session.flush()
+        network_id, owner_id = network.id, network.user_id
+        user = f.UserFactory()
+        session.flush()
+        url = url_for("user.move", user_id=user.id)
+        response = client.assert_url_ok(url, method="POST", data=room_data(room))
+        body = response.data.decode()
+        assert f"das Netz {network.public_ipv4} von" in body
+        assert url_for("user.user_show", user_id=owner_id) in body
+        assert "wohnt bereits" not in body
+        assert session.get(UserNetwork, network_id) is not None
+
+        with client.flashes_message("Benutzer umgezogen", "success"):
+            client.assert_url_redirects(url, method="POST", data=room_data(room, force="y"))
+        session.expire_all()
+        assert session.get(UserNetwork, network_id) is None
+
+    def test_own_network_in_new_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        network = add_network(session, 1)
+        network.room = room
+        session.flush()
+        with client.flashes_message("Benutzer umgezogen", "success"):
+            client.assert_url_redirects(
+                url_for("user.move", user_id=network.user_id), method="POST", data=room_data(room)
+            )
+
+    def test_no_notice_for_empty_nat_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        user = f.UserFactory(without_room=True)
+        session.flush()
+        with client.flashes_message("Benutzer eingezogen", "success"):
+            client.assert_url_redirects(
+                url_for("user.move_in", user_id=user.id), method="POST", data=room_data(room)
+            )
+
+    def test_create_shows_notice(self, client: TestClient, nat_room_resident, config):
+        response = client.assert_url_response_code(
+            url_for("user.create"),
+            code=400,
+            method="POST",
+            data=room_data(
+                nat_room_resident.room,
+                name="Neue Nutzerin",
+                login="neuenutzerin",
+                email="",
+                property_groups=config.member_group.id,
+            ),
+        )
+        assert_notice(response, nat_room_resident)
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools", "no_mails", "config")
+class TestMemberRequestCentralNat:
+    """The residents of the room must not be moved out without a notice."""
+
+    @pytest.fixture
+    def member_request(self, session, nat_room_resident) -> PreMember:
+        request = PreMember(
+            name="Neues Mitglied",
+            login="neuesmitglied",
+            email="neu@example.org",
+            password="password",
+            birthdate=date(2000, 1, 1),
+            move_in_date=date.today(),
+            registered_at=session.scalar(func.current_timestamp()),
+            room=nat_room_resident.room,
+        )
+        session.add(request)
+        session.flush()
+        return request
+
+    @pytest.fixture
+    def finish_url(self, member_request) -> str:
+        return url_for("user.member_request_finish", pre_member_id=member_request.id)
+
+    def test_finish_asks(self, client: TestClient, session, nat_room_resident, finish_url):
+        room = nat_room_resident.room
+        response = client.assert_url_ok(finish_url)
+        assert_notice(response, nat_room_resident)
+        session.refresh(nat_room_resident)
+        assert nat_room_resident.room == room
+        assert session.query(PreMember).count() == 1
+
+    def test_finish_confirmed(self, client: TestClient, session, nat_room_resident, finish_url):
+        room = nat_room_resident.room
+        with client.flashes_message("Nutzer erfolgreich erstellt", "success"):
+            client.assert_url_redirects(finish_url, method="POST")
+        session.refresh(nat_room_resident)
+        assert nat_room_resident.room is None
+        assert session.query(User).filter_by(room=room).one().login == "neuesmitglied"
+
+    def test_finish_empty_room(self, client: TestClient, session, member_request, finish_url):
+        member_request.room = f.RoomFactory(central_nat=True)
+        session.flush()
+        with client.flashes_message("Nutzer erfolgreich erstellt", "success"):
+            client.assert_url_redirects(finish_url)
+
+    def test_merge_shows_notice(
+        self, client: TestClient, session, nat_room_resident, member_request
+    ):
+        user = f.UserFactory()
+        session.flush()
+        url = url_for(
+            "user.member_request_merge_confirm", pre_member_id=member_request.id, user_id=user.id
+        )
+        assert_notice(client.assert_url_ok(url), nat_room_resident)
+
+    def test_merge_confirmed(self, client: TestClient, session, nat_room_resident, member_request):
+        room = nat_room_resident.room
+        user = f.UserFactory()
+        session.flush()
+        client.assert_url_redirects(
+            url_for(
+                "user.member_request_merge_confirm",
+                pre_member_id=member_request.id,
+                user_id=user.id,
+            ),
+            method="POST",
+            data={"merge_room": "y"},
+        )
+        session.refresh(user)
+        session.refresh(nat_room_resident)
+        assert user.room == room
+        assert assert_one(user.networks).room == room
+        assert nat_room_resident.room is None
+
+    def test_merge_without_room(
+        self, client: TestClient, session, nat_room_resident, member_request
+    ):
+        room = nat_room_resident.room
+        user = f.UserFactory()
+        session.flush()
+        client.assert_url_redirects(
+            url_for(
+                "user.member_request_merge_confirm",
+                pre_member_id=member_request.id,
+                user_id=user.id,
+            ),
+            method="POST",
+            data={"merge_name": "y"},
+        )
+        session.refresh(nat_room_resident)
+        assert nat_room_resident.room == room
+
+    def test_merge_with_resident_has_no_notice(
+        self, client: TestClient, nat_room_resident, member_request
+    ):
+        url = url_for(
+            "user.member_request_merge_confirm",
+            pre_member_id=member_request.id,
+            user_id=nat_room_resident.id,
+        )
+        response = client.assert_url_ok(url)
+        assert "In diesem Zimmer wohnt bereits" not in response.data.decode()
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "no_mails", "config")
+def test_merge_without_free_addresses_shows_form(client: TestClient, session):
+    """There are no IP pools, so nothing of the request is merged."""
+    request = PreMember(
+        name="Neues Mitglied",
+        login="neuesmitglied",
+        email="neu@example.org",
+        password="password",
+        birthdate=date(2000, 1, 1),
+        move_in_date=date.today(),
+        registered_at=session.scalar(func.current_timestamp()),
+        room=f.RoomFactory(central_nat=True),
+    )
+    session.add(request)
+    user = f.UserFactory()
+    session.flush()
+    old_room, old_name = user.room, user.name
+    url = url_for("user.member_request_merge_confirm", pre_member_id=request.id, user_id=user.id)
+    with (
+        client.renders_template("generic_form.html"),
+        client.flashes_message("kein Block mehr frei", "error"),
+    ):
+        client.assert_url_ok(url, method="POST", data={"merge_name": "y", "merge_room": "y"})
+    session.refresh(user)
+    assert (user.room, user.name) == (old_room, old_name)
+    assert session.query(PreMember).count() == 1
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "no_mails", "config")
+def test_move_without_free_addresses_shows_form(client: TestClient, session):
+    """There are no IP pools, so moving into a central NAT room fails."""
+    room = f.RoomFactory(central_nat=True)
+    user = f.UserFactory()
+    session.flush()
+    old_room = user.room
+    with (
+        client.renders_template("user/user_move.html"),
+        client.flashes_message("kein Block mehr frei", "error"),
+    ):
+        client.assert_url_ok(
+            url_for("user.move", user_id=user.id), method="POST", data=room_data(room)
+        )
+    session.refresh(user)
+    assert user.room == old_room
 
 
 @pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools")
