@@ -81,6 +81,7 @@ if t.TYPE_CHECKING:
     from .logging import LogEntry, UserLogEntry, TaskLogEntry
     from .host import Host
     from .mpsk_client import MPSKClient
+    from .user_network import UserNetwork
     from .swdd import Tenancy
     from .task import UserTask
     from .traffic import TrafficVolume
@@ -319,6 +320,13 @@ class User(BaseUser, UserMixin):
 
     mpsk_clients: Mapped[list[MPSKClient]] = relationship(
         back_populates="owner", cascade="all, delete-orphan"
+    )
+
+    networks: Mapped[list[UserNetwork]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="UserNetwork.id",
     )
 
     authored_log_entries: Mapped[list[LogEntry]] = relationship(

@@ -10,7 +10,8 @@ from __future__ import annotations
 import operator
 import typing as t
 
-from sqlalchemy import ForeignKey, UniqueConstraint
+from sqlalchemy import ForeignKey, UniqueConstraint, sql
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 
 from pycroft.model import ddl
@@ -25,6 +26,7 @@ if t.TYPE_CHECKING:
     from .port import PatchPort
     from .logging import RoomLogEntry
     from .swdd import Tenancy
+    from .user_network import UserNetwork
 
 
 class Site(IntegerIdModel):
@@ -78,6 +80,12 @@ class Room(IntegerIdModel):
 
     swdd_vo_suchname: Mapped[str | None]
 
+    #: Whether all ports of this room use the central NAT concept (see
+    #: :mod:`pycroft.model.user_network`) instead of the legacy VLAN-per-building concept.
+    #: Such a room has at most one resident and no hosts.
+    #: Use :func:`pycroft.lib.facilities.set_central_nat` to change it.
+    central_nat: Mapped[bool] = mapped_column(default=False, server_default=sql.false())
+
     connected_patch_ports: Mapped[list[PatchPort]] = relationship(
         primaryjoin="and_(PatchPort.room_id == Room.id, PatchPort.switch_port_id.is_not(None))",
         viewonly=True,
@@ -91,6 +99,11 @@ class Room(IntegerIdModel):
     # backrefs
     users: Mapped[list[User]] = relationship(back_populates="room", viewonly=True)
     hosts: Mapped[list[Host]] = relationship(back_populates="room")
+    #: The network active in this central NAT room.
+    #: Its owner does not have to live here.
+    #: ``viewonly``, because otherwise assigning a second network to this room would silently
+    #: clear the room of the first one instead of violating the unique constraint.
+    user_network: Mapped[UserNetwork | None] = relationship(back_populates="room", viewonly=True)
     room_history_entries: Mapped[list[RoomHistoryEntry]] = relationship(
         back_populates="room", order_by="RoomHistoryEntry.id", viewonly=True
     )
@@ -121,6 +134,25 @@ class Room(IntegerIdModel):
     @property
     def level_and_number(self):
         return f"{self.level}-{self.number}"
+
+    @hybrid_property
+    def isid(self) -> int:
+        """The SPB I-SID used by all ports of this room if it uses central NAT."""
+        return 10_000_000 + self.id
+
+    @hybrid_property
+    def qinq_outer(self) -> int:
+        """The outer QinQ VLAN of this room if it uses central NAT.
+
+        Together with :attr:`qinq_inner`, this is unique per room and contains the digits
+        of the room id, e.g. outer ``1006`` and inner ``1613`` for room ``6613``.
+        """
+        return 1000 + self.id // 1000
+
+    @hybrid_property
+    def qinq_inner(self) -> int:
+        """The inner QinQ VLAN (``1000..1999``), see :attr:`qinq_outer`."""
+        return 1000 + self.id % 1000
 
     @property
     def is_switch_room(self):
