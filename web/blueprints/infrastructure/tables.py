@@ -127,3 +127,41 @@ class PortRow(BaseModel):
     room: LinkColResponse | None = None
     edit_link: BtnColResponse
     delete_link: BtnColResponse
+
+
+class IPPoolTable(BootstrapTable):
+    """The pools of one type (one table per tab on the IP pool page)."""
+
+    @t.override
+    def __init__(self, *, pool_type: str, **kw: t.Any) -> None:  # ty: ignore[invalid-method-override]
+        super().__init__(**kw)
+        self.pool_type = pool_type
+
+    id = Column("#")
+    prefix = Column("Präfix")
+    slice_length = Column("Slice")
+    offsets = Column("Reserviert (Anfang / Ende)")
+    usage = Column("Belegt", col_args={"data-sort-name": "used"})
+    description = Column("Beschreibung")
+    edit_link = BtnColumn("Editieren", width=1, hide_if=no_inf_change)
+    delete_link = BtnColumn("Löschen", width=1, hide_if=no_inf_change)
+
+    @property
+    @t.override
+    def toolbar(self) -> HasDunderStr | None:
+        if no_inf_change():
+            return None
+
+        return button_toolbar("IP-Pool", url_for(".ip_pool_create", type=self.pool_type))
+
+
+class IPPoolRow(BaseModel):
+    id: int
+    prefix: str
+    slice_length: str
+    offsets: str
+    used: int  # the sort name
+    usage: str
+    description: str | None = None
+    edit_link: BtnColResponse
+    delete_link: BtnColResponse
