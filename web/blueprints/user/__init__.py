@@ -785,7 +785,7 @@ def move(user_id: int) -> ResponseReturnValue:
     when = form.get_execution_time(now=utcnow)
 
     sess = session.session
-    with abort_on_error(default_response), sess.begin_nested():
+    with abort_on_error(lambda: default_response(refill_form_data=False)), sess.begin_nested():
         lib.user.move(
             user=user,
             building_id=form.building.data.id,
