@@ -31,10 +31,20 @@
               <span class="fa fa-{{ flag['icon'] }}"></span>
             </div>
           {% endfor %}
+          {% if user.room and user.room.central_nat %}
+            <div class="user-flag user-flag-nat" title="Zentrales NAT">
+              <span class="fa fa-duck"></span>
+            </div>
+          {% endif %}
         </div>
         <span class="card-title">{{ user.name }}</span>
       </div>
       <div class="card-bottom">
+        {% if user.room and user.room.central_nat %}
+          <div class="alert user-nat-notice" role="status">
+            <strong>Zentrales NAT</strong> ist in diesem Raum aktiv.
+          </div>
+        {% endif %}
         <section>
           <div class="card-value user-id">
             <span class="fa fa-tag"></span>

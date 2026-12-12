@@ -362,7 +362,7 @@ input.money-amount {
     overflow: auto;  /* To set block context */
     margin-bottom: 10px;
     background-color: var(--bs-secondary-bg);
-    padding: 10px 15px 5px 20px;
+    padding: 7.5px 15px 7.5px 20px;
 }
 
 .card .card-bottom {
@@ -389,8 +389,23 @@ input.money-amount {
     font-size: 250%;
 }
 
+.card .card-top:has(.user-flags) {
+    display: flex;
+    flex-direction: row-reverse;  /* the flags come first in the markup */
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.card .card-top .card-title {
+    margin-bottom: 0;
+}
+
 .card .user-flags {
-    float: right;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
 }
 
 .user-flag {
@@ -420,6 +435,20 @@ input.money-amount {
 .user-flag.user-flag-no {
     background-color: var(--red);
     color: var(--red-bright-60);
+}
+
+.user-flag.user-flag-nat {
+    background-color: var(--bs-primary);
+    color: #fff;
+}
+
+.user-nat-notice {
+    display: inline-block;
+    margin: 0;
+    padding: 2px 10px;
+    border: 0;
+    background-color: var(--bs-primary);
+    color: #fff;
 }
 
 .card .user-login-value {

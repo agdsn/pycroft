@@ -296,6 +296,86 @@ def test_switch_port_table(client: TestClient, session, central_nat):
     assert item["isid"] == (patch_port.room.isid if central_nat else None)
 
 
+@pytest.mark.usefixtures("admin_logged_in", "session")
+class TestUserNetworkTab:
+    @pytest.mark.parametrize("central_nat", [True, False])
+    def test_central_nat_marker(self, client: TestClient, session, central_nat):
+        user = f.UserFactory(room__central_nat=central_nat)
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_show", user_id=user.id))
+        body = response.data.decode()
+        assert ("user-flag-nat" in body) is central_nat
+        assert ("ist in diesem Raum aktiv" in body) is central_nat
+
+    @pytest.mark.parametrize(
+        "user_args, default_tab",
+        [
+            ({"room__central_nat": True}, "network"),
+            ({"room__central_nat": False}, "hosts"),
+            ({"without_room": True}, "hosts"),
+        ],
+    )
+    def test_default_tab(self, client: TestClient, session, user_args, default_tab):
+        user = f.UserFactory(**user_args)
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_show", user_id=user.id))
+        body = response.data.decode()
+        active_panes = re.findall(
+            r'class="tab-pane fade in active show" role="tabpanel"\s+id="(\w+)"', body
+        )
+        active_headers = re.findall(
+            r'class="nav-link user-nav-link active\s*"\s+id="tab-(\w+)"', body
+        )
+        assert active_panes == [default_tab]
+        assert active_headers == [default_tab]
+
+    def test_central_nat_marker_without_room(self, client: TestClient, session):
+        user = f.UserFactory(without_room=True)
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_show", user_id=user.id))
+        assert "user-flag-nat" not in response.data.decode()
+
+    def test_user_with_network(self, client: TestClient, session):
+        network = add_network(session, 7)
+        with client.renders_template("user/user_show.html"):
+            response = client.assert_url_ok(url_for("user.user_show", user_id=network.user.id))
+        body = response.data.decode()
+        assert "141.30.30.7" in body
+        assert "100.64.7.0/24" in body
+
+    def test_user_with_multiple_networks(self, client: TestClient, session):
+        first = add_network(session, 7)
+        second = add_network(session, 8, user=first.user)
+        response = client.assert_url_ok(url_for("user.user_show", user_id=first.user.id))
+        body = response.data.decode()
+        for network in (first, second):
+            assert str(network.public_ipv4) in body
+            assert (
+                url_for("user.user_network_delete", user_id=first.user.id, network_id=network.id)
+                in body
+            )
+
+    def test_room_shown(self, client: TestClient, session):
+        user = f.UserFactory(room__central_nat=True)
+        other_room = f.RoomFactory(central_nat=True)
+        for n, room in enumerate((user.room, other_room, None)):
+            add_network(session, n, user=user).room = room
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_show", user_id=user.id))
+        rows = [r for r in response.data.decode().split("<tr>") if "141.30.30." in r]
+        home, other, reserve = rows
+        marker = "Aktueller Raum des Nutzers"
+        assert url_for("facilities.room_show", room_id=user.room.id) in home
+        assert str(user.room.isid) in home
+        assert f"{user.room.qinq_outer}:{user.room.qinq_inner}" in home
+        assert str(other_room.isid) in other
+        assert marker in home
+        assert url_for("facilities.room_show", room_id=other_room.id) in other
+        assert marker not in other
+        assert "Kein Raum (Reserve)" in reserve
+        assert marker not in reserve
+
+
 @pytest.fixture
 def ip_pools(session: Session) -> list[IPPool]:
     pools = [
@@ -312,6 +392,257 @@ def ip_pools(session: Session) -> list[IPPool]:
     session.add_all(pools)
     session.flush()
     return pools
+
+
+@pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools")
+class TestUserNetworkEdit:
+    def test_create_get(self, client: TestClient, session):
+        user = f.UserFactory()
+        with client.renders_template("generic_form.html"):
+            client.assert_url_ok(url_for("user.user_network_create", user_id=user.id))
+
+    def test_create_automatic(self, client: TestClient, session):
+        user = f.UserFactory()
+        with client.flashes_message("hinzugefügt", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_create", user_id=user.id), method="POST", data={}
+            )
+        session.refresh(user)
+        assert assert_one(user.networks).public_ipv4 == IPAddress("141.30.30.1")
+
+    def test_create_manual(self, client: TestClient, session):
+        user = f.UserFactory()
+        with client.flashes_message("hinzugefügt", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_create", user_id=user.id),
+                method="POST",
+                data={"public_ipv4": "141.30.30.2", "private_ipv4_prefix": "100.64.3.0/24"},
+            )
+        session.refresh(user)
+        network = assert_one(user.networks)
+        assert network.public_ipv4 == IPAddress("141.30.30.2")
+        assert network.private_ipv4_prefix == IPNetwork("100.64.3.0/24")
+
+    @pytest.mark.parametrize(
+        "data, message",
+        [
+            ({"public_ipv4": "kaputt"}, "Keine gültige IPv4-Adresse"),
+            ({"public_ipv4": "2a02::1"}, "IPv4 erwartet"),
+            ({"public_ipv4": "192.0.2.1"}, "Liegt in keinem IP-Pool"),
+            ({"public_ipv4": "141.30.30.5"}, "bereits an einen anderen Nutzer vergeben"),
+            ({"public_ipv6_prefix": "100.64.3.0/24"}, "IPv6 erwartet"),
+            ({"private_ipv4_prefix": "100.64.3.0/25"}, "Muss ein /24 sein"),
+            ({"private_ipv4_prefix": "100.64.3.0"}, "Muss ein /24 sein"),  # parsed as /32
+            ({"private_ipv4_prefix": "100.64.3.1/24"}, "gemeint ist vermutlich 100.64.3.0/24"),
+        ],
+    )
+    def test_create_invalid(self, client: TestClient, session, data, message):
+        add_network(session, 5)
+        user = f.UserFactory()
+        with client.renders_template("generic_form.html"):
+            response = client.assert_url_ok(
+                url_for("user.user_network_create", user_id=user.id), method="POST", data=data
+            )
+        assert message in response.data.decode()
+        session.refresh(user)
+        assert user.networks == []
+
+    def test_create_without_free_addresses(self, client: TestClient, session, ip_pools):
+        session.delete(next(p for p in ip_pools if p.type == IPPoolType.PRIVATE_IPV4))
+        user = f.UserFactory()
+        session.flush()
+        response = client.assert_url_ok(
+            url_for("user.user_network_create", user_id=user.id), method="POST", data={}
+        )
+        assert "Kein freier Block mehr" in response.data.decode()
+        session.refresh(user)
+        assert user.networks == []
+
+    def test_create_additional(self, client: TestClient, session):
+        network = add_network(session, 1)
+        user = network.user
+        with client.flashes_message("hinzugefügt", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_create", user_id=user.id), method="POST", data={}
+            )
+        session.refresh(user)
+        assert len(user.networks) == 2
+
+    @staticmethod
+    def selected_values(response) -> list[str]:
+        options = re.findall(r"<option[^>]*\bselected\b[^>]*>", response.data.decode())
+        return [v for option in options for v in re.findall(r'value="([^"]*)"', option)]
+
+    def test_create_preselects_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        user = f.UserFactory(room=room)
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_network_create", user_id=user.id))
+        assert self.selected_values(response) == [
+            str(room.building.id),
+            str(room.level),
+            room.number,
+        ]
+
+    @pytest.mark.parametrize("central_nat", [True, False])
+    def test_create_does_not_preselect_unusable_room(
+        self, client: TestClient, session, central_nat
+    ):
+        """The room does not use central NAT or already has a network."""
+        room = f.RoomFactory(central_nat=central_nat)
+        user = f.UserFactory(room=room)
+        if central_nat:
+            add_network(session, 1, user=user).room = room
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_network_create", user_id=user.id))
+        assert self.selected_values(response) == ["__None"]
+
+    def test_create_in_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        user = f.UserFactory()
+        session.flush()
+        with client.flashes_message("hinzugefügt", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_create", user_id=user.id),
+                method="POST",
+                data=room_data(room),
+            )
+        session.refresh(user)
+        assert assert_one(user.networks).room == room
+
+    def test_create_reserve_for_resident(self, client: TestClient, session):
+        user = f.UserFactory(room=f.RoomFactory(central_nat=True))
+        session.flush()
+        with client.flashes_message("hinzugefügt", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_create", user_id=user.id),
+                method="POST",
+                data={"building": "__None"},
+            )
+        session.refresh(user)
+        assert assert_one(user.networks).room is None
+
+    def test_create_in_unusable_room(self, client: TestClient, session):
+        legacy, occupied = f.RoomFactory(), f.RoomFactory(central_nat=True)
+        add_network(session, 1).room = occupied
+        user = f.UserFactory()
+        session.flush()
+        building_only = {"building": legacy.building.id}
+        nonexistent = room_data(legacy, level=legacy.level + 1)
+        for data, message in (
+            (room_data(legacy), "nutzt kein zentrales NAT"),
+            (room_data(occupied), "ist bereits das Netz 141.30.30.1"),
+            (building_only, "Raum existiert nicht"),
+            (nonexistent, "Raum existiert nicht"),
+        ):
+            response = client.assert_url_ok(
+                url_for("user.user_network_create", user_id=user.id), method="POST", data=data
+            )
+            assert message in response.data.decode()
+        session.refresh(user)
+        assert user.networks == []
+
+    def test_create_form_marks_fields_optional(self, client: TestClient):
+        user = f.UserFactory()
+        response = client.assert_url_ok(url_for("user.user_network_create", user_id=user.id))
+        body = response.data.decode()
+        assert body.count("(optional)") == 4
+        assert 'placeholder="automatisch aus den IP-Pools"' in body
+
+    def test_delete_single(self, client: TestClient, session):
+        first = add_network(session, 1)
+        user = first.user
+        second = add_network(session, 2, user=user)
+        with client.flashes_message("gelöscht", "success"):
+            client.assert_url_redirects(
+                url_for("user.user_network_delete", user_id=user.id, network_id=first.id),
+                method="POST",
+            )
+        session.refresh(user)
+        assert user.networks == [second]
+
+    def test_delete_get_does_not_delete(self, client: TestClient, session):
+        network = add_network(session, 1)
+        with client.renders_template("generic_form.html"):
+            client.assert_url_ok(
+                url_for("user.user_network_delete", user_id=network.user.id, network_id=network.id)
+            )
+        session.refresh(network.user)
+        assert network.user.networks == [network]
+
+    @staticmethod
+    def edit_url(network: UserNetwork) -> str:
+        return url_for("user.user_network_edit", user_id=network.user.id, network_id=network.id)
+
+    def test_edit_link_and_prefill(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        network = add_network(session, 1)
+        network.room = room
+        session.flush()
+        response = client.assert_url_ok(url_for("user.user_show", user_id=network.user.id))
+        assert self.edit_url(network) in response.data.decode()
+        with client.renders_template("generic_form.html"):
+            response = client.assert_url_ok(self.edit_url(network))
+        selected = re.findall(r"<option[^>]*\bselected\b[^>]*>", response.data.decode())
+        assert any(f'value="{room.number}"' in option for option in selected)
+
+    def test_edit_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        network = add_network(session, 1)
+        with client.flashes_message("bearbeitet", "success"):
+            client.assert_url_redirects(self.edit_url(network), method="POST", data=room_data(room))
+        session.refresh(network)
+        assert network.room == room
+
+    def test_edit_to_legacy_room(self, client: TestClient, session):
+        room = f.RoomFactory(patched_with_subnet=True)
+        network = add_network(session, 1)
+        response = client.assert_url_ok(self.edit_url(network), method="POST", data=room_data(room))
+        assert "nutzt kein zentrales NAT" in response.data.decode()
+        session.refresh(network)
+        assert network.room is None
+
+    def test_edit_to_nonexistent_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        network = add_network(session, 1)
+        data = room_data(room) | {"level": room.level + 1}
+        client.assert_url_ok(self.edit_url(network), method="POST", data=data)
+        session.refresh(network)
+        assert network.room is None
+
+    def test_edit_to_occupied_room(self, client: TestClient, session):
+        room = f.RoomFactory(central_nat=True)
+        existing, network = add_network(session, 1), add_network(session, 2)
+        existing.room = room
+        session.flush()
+        response = client.assert_url_ok(self.edit_url(network), method="POST", data=room_data(room))
+        assert "bereits das Netz 141.30.30.1" in response.data.decode()
+        session.refresh(existing)
+        assert existing.room == room
+
+    def test_edit_of_other_user(self, client: TestClient, session):
+        network = add_network(session, 1)
+        with client.flashes_message("nicht gefunden", "error"):
+            client.assert_url_redirects(
+                url_for("user.user_network_edit", user_id=f.UserFactory().id, network_id=network.id)
+            )
+
+    def test_delete_unknown(self, client: TestClient, session):
+        user = f.UserFactory()
+        with client.flashes_message("nicht gefunden", "error"):
+            client.assert_url_redirects(
+                url_for("user.user_network_delete", user_id=user.id, network_id=999999)
+            )
+
+    def test_delete_of_other_user(self, client: TestClient, session):
+        network = add_network(session, 1)
+        user = f.UserFactory()
+        with client.flashes_message("nicht gefunden", "error"):
+            client.assert_url_redirects(
+                url_for("user.user_network_delete", user_id=user.id, network_id=network.id),
+                method="POST",
+            )
+        assert session.get(UserNetwork, network.id) is not None
 
 
 @pytest.mark.usefixtures("admin_logged_in", "session")
@@ -337,6 +668,16 @@ class TestIPPoolTabs:
         )
         selected = re.findall(r"<option[^>]*\bselected\b[^>]*>", response.data.decode())
         assert any('value="public_ipv6"' in option for option in selected)
+
+
+def room_data(room, **kw) -> dict:
+    return {
+        "building": room.building.id,
+        "level": room.level,
+        "room_number": room.number,
+        "now": "y",
+        **kw,
+    }
 
 
 @pytest.mark.usefixtures("admin_logged_in", "session", "ip_pools")

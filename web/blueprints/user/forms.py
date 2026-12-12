@@ -4,6 +4,7 @@ from __future__ import annotations
 # the Apache License, Version 2.0. See the LICENSE file for details.
 
 
+import netaddr
 from flask import url_for
 from flask_wtf import FlaskForm as Form
 from markupsafe import escape, Markup
@@ -24,7 +25,7 @@ from wtforms_widgets.fields.core import (
     IntegerField,
     TimeField,
 )
-from wtforms_widgets.fields.custom import MacField
+from wtforms_widgets.fields.custom import LazyLoadSelectField, MacField
 from wtforms_widgets.fields.filters import empty_to_none, to_lowercase
 from wtforms_widgets.fields.validators import OptionalIf, MacAddress
 
@@ -395,3 +396,75 @@ class GroupMailForm(Form):
         "{email_internal}, {room_short}, {swdd_person_id}",
     )
     confirm = BooleanField("Bestätigung", [DataRequired()], default=False)
+
+
+def _parse_network(field: Field, *, version: int, host: bool = False) -> None:
+    """Validate `field.data` as an IPv`version` prefix (or single address if `host`)."""
+    if not field.data:
+        return
+    try:
+        value = netaddr.IPAddress(field.data) if host else netaddr.IPNetwork(field.data)
+    except netaddr.AddrFormatError, ValueError, TypeError:
+        raise ValidationError(
+            f"Keine gültige IPv{version}-{'Adresse' if host else 'Präfix-Angabe'}."
+        ) from None
+    if value.version != version:
+        raise ValidationError(f"IPv{version} erwartet.")
+
+
+class UserNetworkEditForm(SelectRoomForm):
+    pass
+
+
+class UserNetworkCreateForm(SelectRoomForm):
+    # overrides the room fields from `SelectRoomForm`: the room is optional
+    building = QuerySelectField(
+        "Wohnheim (optional)",
+        get_label="short_name",
+        query_factory=building_query,
+        allow_blank=True,
+        blank_text="Kein Raum (Reserve)",
+        description="Raum mit zentralem NAT, in dem das Netz aktiv ist."
+        " Ohne Raum wird es als Reserve angelegt.",
+    )
+    level = LazyLoadSelectField(
+        "Etage",
+        coerce=int,
+        choices=[],
+        conditions=["building"],
+        data_endpoint="facilities.json_levels",
+    )
+    room_number = LazyLoadSelectField(
+        "Raumnummer",
+        coerce=str,
+        choices=[],
+        conditions=["building", "level"],
+        data_endpoint="facilities.json_rooms",
+    )
+    public_ipv4 = TextField(
+        "Öffentliche IPv4-Adresse (optional)",
+        description="z.B. 141.30.30.5",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+    public_ipv6_prefix = TextField(
+        "Öffentliches IPv6-Präfix (optional)",
+        description="z.B. 2a02:2121:2131:5::/64",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+    private_ipv4_prefix = TextField(
+        "Privates IPv4-Präfix (optional)",
+        description="z.B. 100.64.5.0/24",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+
+    def validate_public_ipv4(self, field: Field) -> None:
+        _parse_network(field, version=4, host=True)
+
+    def validate_public_ipv6_prefix(self, field: Field) -> None:
+        _parse_network(field, version=6)
+
+    def validate_private_ipv4_prefix(self, field: Field) -> None:
+        _parse_network(field, version=4)
