@@ -1208,6 +1208,7 @@ def move_in(user_id: int) -> ResponseReturnValue:
             begin_membership=form.begin_membership.data,
             processor=current_user,
             when=when,
+            comment=form.comment.data,
         )
     session.session.commit()
 

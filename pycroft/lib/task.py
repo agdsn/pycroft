@@ -176,6 +176,7 @@ class UserMoveInTaskImpl(UserTaskImpl[UserMoveInParams]):
             processor=task.creator,
             birthdate=parameters.birthdate,
             host_annex=parameters.host_annex,
+            comment=parameters.comment,
             begin_membership=parameters.begin_membership,
         )
 

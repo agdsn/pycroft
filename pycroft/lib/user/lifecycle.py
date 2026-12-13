@@ -155,6 +155,7 @@ def move_in(
     host_annex: bool = False,
     begin_membership: bool = True,
     when: DateTimeTz | None = None,
+    comment: str | None = None,
 ) -> User | UserTask:
     """Move in a user in a given room and do some initialization.
 
@@ -178,6 +179,7 @@ def move_in(
         annex host to new user
     :param begin_membership: Starts a membership if true
     :param when: The date at which the user should be moved in
+    :param comment: a comment for the log entry
 
     :return: The user object.
     """
@@ -192,6 +194,7 @@ def move_in(
             birthdate=birthdate,
             host_annex=host_annex,
             begin_membership=begin_membership,
+            comment=comment,
         )
         return schedule_user_task(
             task_type=TaskType.USER_MOVE_IN,
@@ -239,7 +242,12 @@ def move_in(
                 session.session.add(Interface(mac=mac, host=new_host))
                 setup_ipv4_networking(session.session, new_host)
 
-        msg = deferred_gettext("Moved in: {room}").format(room=room.short_name)
+        if comment:
+            msg = deferred_gettext("Moved in: {room}\nComment: {comment}").format(
+                room=room.short_name, comment=comment
+            )
+        else:
+            msg = deferred_gettext("Moved in: {room}").format(room=room.short_name)
     else:
         msg = deferred_gettext("Moved in!")
 

@@ -69,6 +69,7 @@ class UserMoveInSchema(Schema):
     birthdate = fields.Date(allow_none=True, load_default=None)
     begin_membership = fields.Bool(load_default=True)
     host_annex = fields.Bool(load_default=False)
+    comment = fields.Str(allow_none=True, load_default=None)
 
     @post_load
     @handle_validation_error
@@ -85,3 +86,4 @@ class UserMoveInParams(TaskParams):
     birthdate: date | None = None
     begin_membership: bool = True
     host_annex: bool = False
+    comment: str | None = None
