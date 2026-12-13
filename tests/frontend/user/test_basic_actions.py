@@ -63,7 +63,7 @@ class TestInhabitingUser:
                 url_for("user.block", user_id=user.id),
                 expected_location=user_show_endpoint,
                 method="post",
-                data={"ends_at-unlimited": "y", "reason": "Ist doof"},
+                data={"ends_at": "__default__", "reason": "Ist doof"},
             )
 
         with client.flashes_message("Nutzer entsperrt", "success"):
