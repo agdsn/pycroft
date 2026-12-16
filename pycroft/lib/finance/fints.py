@@ -4,6 +4,7 @@
 
 from datetime import date
 
+from fints.camt_parser import camt053_to_dict
 from fints.client import FinTS3PinTanClient
 from fints.models import Transaction as FinTSTransaction
 from mt940.models import Transaction as MT940Transaction
@@ -24,4 +25,10 @@ def get_fints_transactions(
     )
     if acc is None:
         raise KeyError(f"BankAccount with IBAN {bank_account.iban} not found.")
-    return fints_client.get_transactions(acc, start_date, end_date)
+    # Use get_transactions_xml to force using camt.053
+    response = fints_client.get_transactions_xml(acc, start_date, end_date)
+    booked_streams, pending_streams = response
+    transactions: list[FinTSTransaction] = []
+    for s in booked_streams:
+        transactions += [FinTSTransaction(t) for t in camt053_to_dict(s)]
+    return transactions
