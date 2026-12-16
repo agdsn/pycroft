@@ -225,6 +225,14 @@ class UserMovedInTemplate(MailTemplate):
     subject = "Wohnortänderung // Change of residence"
 
 
+class UserMovedOutNewResidentTemplate(MailTemplate):
+    """Sent to a user who was moved out because someone else moved into their
+    central NAT room. Expects the old ``room`` as argument."""
+
+    template = "user_moved_out_new_resident.html"
+    subject = "Auszug aus deinem Zimmer // Moved out of your room"
+
+
 class UserCreatedTemplate(MailTemplate):
     template = "user_created.html"
     subject = "Willkommen bei der AG DSN // Welcome to the AG DSN"

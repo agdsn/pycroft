@@ -4,6 +4,7 @@ from __future__ import annotations
 # the Apache License, Version 2.0. See the LICENSE file for details.
 
 
+import netaddr
 from flask import url_for
 from flask_wtf import FlaskForm as Form
 from markupsafe import escape, Markup
@@ -24,12 +25,13 @@ from wtforms_widgets.fields.core import (
     IntegerField,
     TimeField,
 )
-from wtforms_widgets.fields.custom import MacField
+from wtforms_widgets.fields.custom import LazyLoadSelectField, MacField
 from wtforms_widgets.fields.filters import empty_to_none, to_lowercase
 from wtforms_widgets.fields.validators import OptionalIf, MacAddress
 
 from pycroft.helpers import utc
 from pycroft.lib.user import find_similar_users
+from pycroft.lib.user_network import get_network_in
 from pycroft.model.address import Address
 from pycroft.model.facilities import Room
 from pycroft.model.user import PropertyGroup, User
@@ -150,6 +152,55 @@ class UniqueEmail:
         )
 
 
+def central_nat_residents_notice(room: Room | None, user: User | None = None) -> Markup | None:
+    """Notice that `user` moving into `room` will affect other users, if it does.
+
+    Only one user can live in a central NAT room, so moving in moves out the previous
+    residents (see :func:`pycroft.lib.user.lifecycle._move_out_other_residents`).
+    A network of someone living elsewhere is deleted
+    (see :func:`pycroft.lib.user_network.ensure_user_network`).
+
+    :param user: The user moving in, if they already exist
+    """
+    if room is None or not room.central_nat:
+        return None
+    residents = [u for u in session.scalars(select(User).filter_by(room=room)) if u != user]
+    network = get_network_in(session, room)
+
+    def link(u: User) -> str:
+        return (
+            f"""<a target="_blank" href="{url_for("user.user_show", user_id=u.id)}">"""
+            f"{escape(u.name)}</a>"
+        )
+
+    notices = []
+    if residents:
+        notices.append(
+            f"In diesem Zimmer wohnt bereits {', '.join(link(u) for u in residents)}."
+            "<br/>Bisherige Bewohner werden beim Einzug automatisch ausgezogen."
+            " Ihre Mitgliedschaft bleibt bestehen; sie werden per E-Mail"
+            " an eine mögliche Kündigung erinnert."
+        )
+    if network is not None and network.user not in (user, *residents):
+        notices.append(
+            f"In diesem Zimmer ist das Netz {network.public_ipv4} von {link(network.user)} aktiv."
+            " Es wird beim Einzug gelöscht."
+        )
+    return Markup("Zentrales NAT: " + "<br/>".join(notices)) if notices else None
+
+
+def validate_central_nat_residents(form: UserMoveForm | UserCreateForm) -> None:
+    """Show the :func:`central_nat_residents_notice` for the selected room.
+
+    It has to be confirmed via the “do it anyway” checkbox.
+    """
+    if form.force.data:
+        return
+    user = form.user if isinstance(form, UserMoveForm) else None
+    if notice := central_nat_residents_notice(UniqueName().try_get_room(form), user):
+        raise ValidationError(Markup(f"{confirmable_div(form.force.name)}* {notice}</div>"))
+
+
 class UserSearchForm(Form):
     id = TextField("Nutzer-ID")
     name = TextField("Name")
@@ -197,6 +248,9 @@ class UserEditAddressForm(CreateAddressForm):
 
 
 class UserMoveForm(SelectRoomForm):
+    #: The user to be moved
+    user: User | None = None
+
     comment = TextAreaField(
         "Kommentar",
         description="Wenn gegeben Referenz zum Ticket",
@@ -210,6 +264,11 @@ class UserMoveForm(SelectRoomForm):
         description="Optional. In UTC angeben.",
         render_kw={"placeholder": "hh:mm"},
     )
+
+    force = ConfirmCheckboxField("* Hinweise ignorieren")
+
+    def validate_room_number(self, field: Field) -> None:
+        validate_central_nat_residents(self)
 
     def get_execution_time(self, now: DateTimeTz) -> DateTimeTz:
         if self.now.data:
@@ -245,6 +304,9 @@ class UserCreateForm(UserBaseDataForm, SelectRoomForm):
     force = ConfirmCheckboxField("* Hinweise ignorieren")
 
     _order = ("name", "building", "level", "room_number")
+
+    def validate_room_number(self, field: Field) -> None:
+        validate_central_nat_residents(self)
 
 
 class NonResidentUserCreateForm(UserBaseDataForm, CreateAddressForm):
@@ -395,3 +457,75 @@ class GroupMailForm(Form):
         "{email_internal}, {room_short}, {swdd_person_id}",
     )
     confirm = BooleanField("Bestätigung", [DataRequired()], default=False)
+
+
+def _parse_network(field: Field, *, version: int, host: bool = False) -> None:
+    """Validate `field.data` as an IPv`version` prefix (or single address if `host`)."""
+    if not field.data:
+        return
+    try:
+        value = netaddr.IPAddress(field.data) if host else netaddr.IPNetwork(field.data)
+    except netaddr.AddrFormatError, ValueError, TypeError:
+        raise ValidationError(
+            f"Keine gültige IPv{version}-{'Adresse' if host else 'Präfix-Angabe'}."
+        ) from None
+    if value.version != version:
+        raise ValidationError(f"IPv{version} erwartet.")
+
+
+class UserNetworkEditForm(SelectRoomForm):
+    pass
+
+
+class UserNetworkCreateForm(SelectRoomForm):
+    # overrides the room fields from `SelectRoomForm`: the room is optional
+    building = QuerySelectField(
+        "Wohnheim (optional)",
+        get_label="short_name",
+        query_factory=building_query,
+        allow_blank=True,
+        blank_text="Kein Raum (Reserve)",
+        description="Raum mit zentralem NAT, in dem das Netz aktiv ist."
+        " Ohne Raum wird es als Reserve angelegt.",
+    )
+    level = LazyLoadSelectField(
+        "Etage",
+        coerce=int,
+        choices=[],
+        conditions=["building"],
+        data_endpoint="facilities.json_levels",
+    )
+    room_number = LazyLoadSelectField(
+        "Raumnummer",
+        coerce=str,
+        choices=[],
+        conditions=["building", "level"],
+        data_endpoint="facilities.json_rooms",
+    )
+    public_ipv4 = TextField(
+        "Öffentliche IPv4-Adresse (optional)",
+        description="z.B. 141.30.30.5",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+    public_ipv6_prefix = TextField(
+        "Öffentliches IPv6-Präfix (optional)",
+        description="z.B. 2a02:2121:2131:5::/64",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+    private_ipv4_prefix = TextField(
+        "Privates IPv4-Präfix (optional)",
+        description="z.B. 100.64.5.0/24",
+        filters=[empty_to_none],
+        render_kw={"placeholder": "automatisch aus den IP-Pools"},
+    )
+
+    def validate_public_ipv4(self, field: Field) -> None:
+        _parse_network(field, version=4, host=True)
+
+    def validate_public_ipv6_prefix(self, field: Field) -> None:
+        _parse_network(field, version=6)
+
+    def validate_private_ipv4_prefix(self, field: Field) -> None:
+        _parse_network(field, version=4)

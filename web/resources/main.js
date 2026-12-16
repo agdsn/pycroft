@@ -37,3 +37,4 @@ import './css/autocomplete.css';
 import './css/style.css';
 
 import '@fortawesome/fontawesome-free/js/all'
+import './js/custom-icons';

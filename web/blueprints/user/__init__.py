@@ -35,6 +35,7 @@ from flask.typing import ResponseReturnValue
 from flask_login import current_user
 from flask_wtf import FlaskForm
 from markupsafe import Markup
+import netaddr
 from sqlalchemy.orm import Session
 
 import pycroft.lib.user
@@ -48,9 +49,19 @@ from pycroft.exc import PycroftException
 from pycroft.helpers import utc
 from pycroft.helpers.i18n import gettext, deferred_gettext
 from pycroft.helpers.interval import closed, closedopen, starting_from
-from pycroft.helpers.net import ip_regex, mac_regex
+from pycroft.helpers.net import is_ip_address, mac_regex
 from pycroft.lib.facilities import get_room
 from pycroft.lib.logging import log_user_event
+from pycroft.lib.user_network import (
+    UserNetworkInvalidException,
+    IPPoolExhaustedException,
+    RoomHasUserNetworkException,
+    RoomWithoutCentralNatException,
+    create_user_network,
+    get_network_in,
+    edit_user_network,
+    release_user_network,
+)
 from pycroft.lib.membership import (
     make_member_of,
     remove_member_of,
@@ -83,6 +94,7 @@ from pycroft.lib.user_deletion import (
 from pycroft.model import session
 from pycroft.model.facilities import Room
 from pycroft.model.swdd import Tenancy
+from pycroft.model.user_network import IPPoolType, UserNetwork
 from pycroft.model.user import (
     User,
     Membership,
@@ -95,6 +107,7 @@ from web.blueprints.helpers.exception import abort_on_error
 from web.blueprints.helpers.form import refill_room_data
 from web.blueprints.helpers.user import get_user_or_404, get_pre_member_or_404
 from web.blueprints.host.tables import HostTable
+from web.blueprints.infrastructure.forms import IP_POOL_TYPE_LABELS
 from web.blueprints.mpskclient.tables import MPSKTable
 from web.blueprints.navigation import BlueprintNavigation
 from web.blueprints.task.tables import TaskTable
@@ -109,7 +122,10 @@ from web.blueprints.user.forms import (
     UserMoveOutForm,
     UserEditGroupMembership,
     UserResetPasswordForm,
+    UserNetworkCreateForm,
+    UserNetworkEditForm,
     UserMoveInForm,
+    central_nat_residents_notice,
     PreMemberEditForm,
     PreMemberDenyForm,
     PreMemberMergeForm,
@@ -267,7 +283,7 @@ def json_search() -> ResponseReturnValue:
         query = g("query")
     except TypeError, ValueError:
         return abort(400)
-    ip_invalid = ip_address and not re.match(ip_regex, ip_address)
+    ip_invalid = ip_address and not is_ip_address(ip_address)
     mac_invalid = mac and not re.match(mac_regex, mac)
     if ip_invalid or mac_invalid:
         return abort(400)
@@ -759,6 +775,7 @@ def create_non_resident() -> ResponseReturnValue:
 def move(user_id: int) -> ResponseReturnValue:
     user = get_user_or_404(user_id)
     form = UserMoveForm()
+    form.user = user
 
     def default_response(refill_form_data: bool = False) -> ResponseReturnValue:
         if not form.is_submitted() or refill_form_data:
@@ -785,7 +802,7 @@ def move(user_id: int) -> ResponseReturnValue:
     when = form.get_execution_time(now=utcnow)
 
     sess = session.session
-    with abort_on_error(default_response), sess.begin_nested():
+    with abort_on_error(lambda: default_response(refill_form_data=False)), sess.begin_nested():
         lib.user.move(
             user=user,
             building_id=form.building.data.id,
@@ -1085,6 +1102,176 @@ def reset_wifi_password(user_id: int) -> ResponseReturnValue:
     return render_template("user/user_reset_wifi_password.html", form=form, user_id=user_id)
 
 
+def _invalid_slice_message(e: UserNetworkInvalidException) -> str:
+    match e.reason:
+        case "no_pool":
+            return f"Liegt in keinem IP-Pool vom Typ „{IP_POOL_TYPE_LABELS[e.pool_type]}“."
+        case "wrong_length":
+            assert e.pool is not None
+            return f"Muss ein /{e.pool.slice_length} sein (Slice-Länge von Pool {e.pool.prefix})."
+        case "not_network":
+            return f"Keine Netzadresse, gemeint ist vermutlich {e.slice.cidr}."
+        case "taken":
+            return "Ist bereits an einen anderen Nutzer vergeben."
+
+
+def _invalid_room_message(e: RoomWithoutCentralNatException | RoomHasUserNetworkException) -> str:
+    if isinstance(e, RoomWithoutCentralNatException):
+        return "Dieser Raum nutzt kein zentrales NAT."
+    return (
+        f"In diesem Raum ist bereits das Netz {e.network.public_ipv4}"
+        f" von {e.network.user.name} aktiv."
+    )
+
+
+@bp.route("/<int:user_id>/network/create", methods=["GET", "POST"])
+@access.require("hosts_change")
+def user_network_create(user_id: int) -> ResponseReturnValue:
+    user = get_user_or_404(user_id)
+    cancel_to = url_for(".user_show", user_id=user_id, _anchor="network")
+
+    form = UserNetworkCreateForm()
+    if (
+        not form.is_submitted()
+        and user.room is not None
+        and user.room.central_nat
+        and get_network_in(session.session, user.room) is None
+    ):
+        refill_room_data(form, user.room)
+
+    fields = {
+        IPPoolType.PUBLIC_IPV4: form.public_ipv4,
+        IPPoolType.PUBLIC_IPV6: form.public_ipv6_prefix,
+        IPPoolType.PRIVATE_IPV4: form.private_ipv4_prefix,
+    }
+
+    def default_response() -> ResponseReturnValue:
+        return render_template(
+            "generic_form.html",
+            page_title=f"Nutzernetz für {user.name} hinzufügen",
+            form_args={"form": form, "cancel_to": cancel_to, "submit_text": "Hinzufügen"},
+        )
+
+    if form.validate_on_submit():
+        room = None
+        if form.building.data is not None:
+            room = get_room(
+                building_id=form.building.data.id,
+                level=form.level.data,
+                room_number=form.room_number.data,
+            )
+            if room is None:
+                form.room_number.errors = [*form.room_number.errors, "Raum existiert nicht."]
+                return default_response()
+
+        nested = session.session.begin_nested()
+        try:
+            create_user_network(
+                session.session,
+                user,
+                current_user,
+                room=room,
+                public_ipv4=netaddr.IPAddress(v) if (v := form.public_ipv4.data) else None,
+                public_ipv6_prefix=netaddr.IPNetwork(v)
+                if (v := form.public_ipv6_prefix.data)
+                else None,
+                private_ipv4_prefix=netaddr.IPNetwork(v)
+                if (v := form.private_ipv4_prefix.data)
+                else None,
+            )
+        except (RoomWithoutCentralNatException, RoomHasUserNetworkException) as e:
+            nested.rollback()
+            form.room_number.errors = [*form.room_number.errors, _invalid_room_message(e)]
+        except UserNetworkInvalidException as e:
+            nested.rollback()
+            field = fields[e.pool_type]
+            field.errors = [*field.errors, _invalid_slice_message(e)]
+        except IPPoolExhaustedException as e:
+            nested.rollback()
+            field = fields[e.pool_type]
+            field.errors = [
+                *field.errors,
+                f"Kein freier Block mehr in den IP-Pools vom Typ „{IP_POOL_TYPE_LABELS[e.pool_type]}“.",
+            ]
+        else:
+            nested.commit()
+            session.session.commit()
+            flash("Nutzernetz hinzugefügt.", "success")
+            return redirect(cancel_to)
+
+    return default_response()
+
+
+@bp.route("/<int:user_id>/network/<int:network_id>/edit", methods=["GET", "POST"])
+@access.require("hosts_change")
+def user_network_edit(user_id: int, network_id: int) -> ResponseReturnValue:
+    user = get_user_or_404(user_id)
+    cancel_to = url_for(".user_show", user_id=user_id, _anchor="network")
+    network = session.session.get(UserNetwork, network_id)
+    if network is None or network.user_id != user.id:
+        flash(f"Nutzernetz mit ID {network_id} nicht gefunden!", "error")
+        return redirect(cancel_to)
+
+    form = UserNetworkEditForm()
+    if not form.is_submitted():
+        refill_room_data(form, network.room or user.room)
+
+    if form.validate_on_submit():
+        room = get_room(
+            building_id=form.building.data.id,
+            level=form.level.data,
+            room_number=form.room_number.data,
+        )
+        error = None
+        if room is None:
+            error = "Raum existiert nicht."
+        else:
+            try:
+                edit_user_network(session.session, network, room, current_user)
+            except (RoomWithoutCentralNatException, RoomHasUserNetworkException) as e:
+                error = _invalid_room_message(e)
+        if error is None:
+            session.session.commit()
+            flash("Nutzernetz bearbeitet.", "success")
+            return redirect(cancel_to)
+        form.room_number.errors = [*form.room_number.errors, error]
+
+    return render_template(
+        "generic_form.html",
+        page_title=f"Nutzernetz {network.public_ipv4} von {user.name} bearbeiten",
+        form_args={"form": form, "cancel_to": cancel_to, "submit_text": "Speichern"},
+    )
+
+
+@bp.route("/<int:user_id>/network/<int:network_id>/delete", methods=["GET", "POST"])
+@access.require("hosts_change")
+def user_network_delete(user_id: int, network_id: int) -> ResponseReturnValue:
+    user = get_user_or_404(user_id)
+    cancel_to = url_for(".user_show", user_id=user_id, _anchor="network")
+    network = session.session.get(UserNetwork, network_id)
+    if network is None or network.user_id != user.id:
+        flash(f"Nutzernetz mit ID {network_id} nicht gefunden!", "error")
+        return redirect(cancel_to)
+
+    form = FlaskForm()
+    if form.validate_on_submit():
+        release_user_network(session.session, network, current_user)
+        session.session.commit()
+        flash("Nutzernetz gelöscht.", "success")
+        return redirect(cancel_to)
+
+    return render_template(
+        "generic_form.html",
+        page_title=f"Nutzernetz {network.public_ipv4} von {user.name} löschen",
+        form_args={
+            "form": form,
+            "cancel_to": cancel_to,
+            "submit_text": "Löschen",
+            "actions_offset": 0,
+        },
+    )
+
+
 @bp.route("/<int:user_id>/block", methods=["GET", "POST"])
 @access.require("user_change")
 def block(user_id: int) -> ResponseReturnValue:
@@ -1172,6 +1359,7 @@ def move_out(user_id: int) -> ResponseReturnValue:
 def move_in(user_id: int) -> ResponseReturnValue:
     form = UserMoveInForm()
     user = get_user_or_404(user_id)
+    form.user = user
 
     def default_response() -> ResponseReturnValue:
         return (
@@ -1208,6 +1396,7 @@ def move_in(user_id: int) -> ResponseReturnValue:
             begin_membership=form.begin_membership.data,
             processor=current_user,
             when=when,
+            comment=form.comment.data,
         )
     session.session.commit()
 
@@ -1363,12 +1552,28 @@ def member_request_delete(pre_member_id: int) -> ResponseReturnValue:
     )
 
 
-@bp.route("member-request/<int:pre_member_id>/finish")
+@bp.route("member-request/<int:pre_member_id>/finish", methods=["GET", "POST"])
 @access.require("user_change")
 def member_request_finish(pre_member_id: int) -> ResponseReturnValue:
     prm = get_pre_member_or_404(pre_member_id)
 
-    default_response = redirect(url_for(".member_request_edit", pre_member_id=prm.id))
+    edit_url = url_for(".member_request_edit", pre_member_id=prm.id)
+    default_response = redirect(edit_url)
+
+    if notice := central_nat_residents_notice(prm.room):
+        form = FlaskForm()
+        if not form.validate_on_submit():
+            flash(notice, "warning")
+            return render_template(
+                "generic_form.html",
+                page_title=f"Mitgliedschaftsanfrage von {prm.name} abschließen",
+                form_args={
+                    "form": form,
+                    "cancel_to": edit_url,
+                    "submit_text": "Trotzdem abschließen",
+                    "actions_offset": 0,
+                },
+            )
 
     with abort_on_error(default_response), session.session.begin_nested():
         user = finish_member_request(prm, processor=current_user, ignore_similar_name=True)
@@ -1420,6 +1625,7 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
     )
     form.merge_birthdate.label.text = f"Geburtsdatum: {user.birthdate} ➡ {prm.birthdate}"
 
+    notice = None
     if prm.room is None or prm.room == user.room:
         form.merge_room.render_kw = {"disabled": True}
     else:
@@ -1428,8 +1634,28 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
             prm.room.short_name if prm.room else None,
             prm.move_in_date.isoformat() if prm.move_in_date is not None else "Sofort",
         )
+        notice = central_nat_residents_notice(prm.room, user)
 
-    if form.validate_on_submit():
+    def default_response() -> ResponseReturnValue:
+        if notice:
+            flash(notice, "warning")
+        form_args = {
+            "form": form,
+            "cancel_to": url_for(".member_request_edit", pre_member_id=pre_member_id),
+            "submit_text": "Zusammenführen",
+            "form_render_mode": "basic",
+            "field_render_mode": "basic",
+        }
+        return render_template(
+            "generic_form.html",
+            page_title="Mitgliedschaftsanfrage zusammenführen",
+            form_args=form_args,
+        )
+
+    if not form.validate_on_submit():
+        return default_response()
+
+    with abort_on_error(default_response), session.session.begin_nested():
         lib.user.merge_member_request(
             user,
             prm,
@@ -1441,24 +1667,11 @@ def member_request_merge_confirm(pre_member_id: int, user_id: int) -> ResponseRe
             form.merge_birthdate.data,
             processor=current_user,
         )
+    session.session.commit()
 
-        session.session.commit()
+    send_member_request_merged_email(prm, user, form.merge_password.data)
 
-        send_member_request_merged_email(prm, user, form.merge_password.data)
-
-        return redirect(url_for(".user_show", user_id=user.id))
-
-    form_args = {
-        "form": form,
-        "cancel_to": url_for(".member_request_edit", pre_member_id=prm.id),
-        "submit_text": "Zusammenführen",
-        "form_render_mode": "basic",
-        "field_render_mode": "basic",
-    }
-
-    return render_template(
-        "generic_form.html", page_title="Mitgliedschaftsanfrage zusammenführen", form_args=form_args
-    )
+    return redirect(url_for(".user_show", user_id=user.id))
 
 
 @bp.route("json/member-requests")

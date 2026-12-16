@@ -14,10 +14,15 @@ eingetragen wurde:
 {{ user.address.zip_code }} {{ user.address.city }}
 {{ user.address.country }}
 
+{% if user.room.central_nat -%}
+Dein Netzwerkanschluss in diesem Zimmer ist bereits eingerichtet. Du musst ihn nicht
+freischalten und keine MAC-Adresse angeben.
+{%- else -%}
 Du kannst deinen Netzwerkanschluss nach vorherigem Login auf unserer {{ link.render_link("Internetseite", "https://agdsn.de/sipa/usersuite/") }}
 freischalten.
 Falls du deinen Netzwerkanschluss bereits freigeschaltet hast, sollte dieser nun
 mit der korrekten MAC Adresse in dem oben angegebenen Zimmer funktionieren.
+{%- endif %}
 
 Um bei anstehenden Wartungsarbeiten an deinem Netzwerkanschluss immer rechtzeitig
 informiert zu sein, empfehlen wir dir unsere {{ link.render_link("Statusseite", "https://status.agdsn.net/subscribers/subscribe") }} zu abonnieren.
@@ -37,9 +42,14 @@ member account:
 {{ user.address.zip_code }} {{ user.address.city }}
 {{ user.address.country }}
 
+{% if user.room.central_nat -%}
+Your network connection in this room is already set up. You do not have to enable it
+or enter a MAC address.
+{%- else -%}
 You can enable your network connection after logging in on our {{ link.render_link("webpage", "https://agdsn.de/sipa/usersuite/") }}.
 If you have already enabled your network connection, it should now
 work with the correct MAC address in the room specified above.
+{%- endif %}
 
 To always receive the latest news about upcoming maintenance, we recommend to
 subscribe to our {{ link.render_link("status page", "https://status.agdsn.net/subscribers/subscribe") }}.

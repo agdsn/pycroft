@@ -14,7 +14,13 @@ from sqlalchemy.orm import aliased, contains_eager, joinedload
 
 from pycroft.helpers.i18n import deferred_gettext
 from pycroft.lib.exc import PycroftLibException
+from pycroft.lib.host import host_delete
 from pycroft.lib.logging import log_room_event
+from pycroft.lib.user_network import (
+    activate_user_network,
+    get_network_in,
+    release_user_network,
+)
 from pycroft.model import session
 from pycroft.model.address import Address
 from pycroft.model.facilities import Room, Building
@@ -28,6 +34,23 @@ logger = logging.getLogger(__name__)
 
 class RoomAlreadyExistsException(PycroftLibException):
     pass
+
+
+class CentralNatRoomResidentsException(PycroftLibException):
+    """A central NAT room must not have more than one resident."""
+
+    def __init__(self, room: Room) -> None:
+        super().__init__(f"Room {room.short_name} has more than one resident")
+        self.room = room
+
+
+class CentralNatRoomHostsException(PycroftLibException):
+    """The hosts in a room belong to someone who would not get its network."""
+
+    def __init__(self, room: Room, hosts: t.Sequence[Host]) -> None:
+        super().__init__(f"Room {room.short_name} contains hosts of other users")
+        self.room = room
+        self.hosts = hosts
 
 
 def get_overcrowded_rooms(building_id: int | None = None) -> dict[int, list[User]]:
@@ -167,6 +190,54 @@ def edit_room(
             user.address = room.address
 
     return room
+
+
+def get_central_nat_user(room: Room) -> tuple[User | None, list[Host]]:
+    """Determine who is affected by enabling central NAT in the room.
+
+    This is the resident or, if nobody lives there, the owner of the hosts in the room.
+
+    :return: the user who will get a network, and their hosts, which will be deleted
+    :raises CentralNatRoomResidentsException: if the room has more than one resident
+    :raises CentralNatRoomHostsException: if there are hosts of anyone else
+    """
+    if len(room.users) > 1:
+        raise CentralNatRoomResidentsException(room)
+    hosts = [h for h in room.hosts if not h.switch]
+    candidates = room.users or [h.owner for h in hosts]
+    user = candidates[0] if candidates else None
+    if foreign := [h for h in hosts if h.owner != user]:
+        raise CentralNatRoomHostsException(room, foreign if room.users else hosts)
+    return user, hosts
+
+
+@with_transaction
+def set_central_nat(room: Room, enabled: bool, processor: User) -> None:
+    """Switch the room between central NAT and the legacy concept.
+
+    Enabling deletes the hosts in the room and gives the affected user
+    (see :func:`get_central_nat_user`) a network there.  Disabling deletes the network
+    active in the room.  Hosts are not restored.
+
+    See :func:`get_central_nat_user` and :func:`.create_user_network` for the exceptions.
+    """
+    if room.central_nat == enabled:
+        return
+
+    if enabled:
+        user, hosts = get_central_nat_user(room)
+        for host in hosts:
+            host_delete(host, processor)
+        room.central_nat = True
+        if user is not None:
+            activate_user_network(session.session, user, room, processor)
+    else:
+        if (network := get_network_in(session.session, room)) is not None:
+            release_user_network(session.session, network, processor)
+        room.central_nat = False
+
+    message = deferred_gettext("Changed central NAT to {}.").format(enabled)
+    log_room_event(message.to_json(), processor, room)
 
 
 def get_room(building_id: int, level: int, room_number: str) -> Room | None:

@@ -87,6 +87,9 @@
 {% set page_title = "Nutzer anzeigen" %}
 
 {% block content %}
+  {# users in central NAT rooms have networks instead of hosts #}
+  {% set default_tab = 'network' if user.room and user.room.central_nat else 'hosts' %}
+
   {# Stammdaten #}
   <section id="master-data">
     <div class="body">
@@ -99,8 +102,9 @@
   <div class="container-fluid">
     <!--<div class="col-lg-12">-->
       <ul class="nav nav-tabs">
-        {{ tabheader('hosts', 'Hosts', 'fa-laptop', classes="active", badge=(user.hosts | length)) }}
-        {{ tabheader('mpsk', 'MPSK Clients', 'fa-wifi', badge=(user.mpsk_clients | length)) }}
+        {{ tabheader('hosts', 'Hosts', 'fa-laptop', classes=("active" if default_tab == 'hosts' else ""), badge=(user.hosts | length)) }}
+        {{ tabheader('network', 'Netz', 'fa-network-wired', classes=("active" if default_tab == 'network' else ""), badge=(user.networks | length)) }}
+        {{ tabheader('mpsk', 'MPSK', 'fa-wifi', badge=(user.mpsk_clients | length)) }}
         {{ tabheader('tasks', 'Tasks', 'fa-clipboard-check', badge=(user.tasks | length), badge_color=('#d9534f' if user.tasks | length > 0 else None)) }}
         {{ tabheader('logs', 'Logs', 'fa-list-ul', badge=(user.log_entries | length)) }}
         {{ tabheader('traffic', 'Traffic', 'fa-chart-area') }}
@@ -111,8 +115,11 @@
       </ul>
 
       <div class="tab-content">
-        {% call tabpane('hosts', classes="in active show") %}
+        {% call tabpane('hosts', classes=("in active show" if default_tab == 'hosts' else "")) %}
           {% include "user/_user_show_hosts.html" with context %}
+        {% endcall %}
+        {% call tabpane('network', classes=("in active show" if default_tab == 'network' else "")) %}
+          {% include "user/_user_show_network.html" with context %}
         {% endcall %}
         {% call tabpane('mpsk') %}
           {% include "user/_user_show_mpsk.html" with context %}

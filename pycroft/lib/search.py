@@ -5,14 +5,30 @@ pycroft.lib.search
 
 from pycroft.model.session import session
 import re
+from ipaddress import IPv4Address, IPv6Address
 
-from sqlalchemy import or_, func, cast, Text
+from sqlalchemy import ColumnElement, or_, func, cast, Text
 from sqlalchemy.orm import Query
 
-from pycroft.helpers.net import mac_regex, ip_regex
+from pycroft.helpers.net import mac_regex, is_ip_address
 from pycroft.model.facilities import Room
 from pycroft.model.host import Host, Interface, IP
 from pycroft.model.user import User, Membership, PropertyGroup
+from pycroft.model.user_network import UserNetwork
+
+
+def user_has_ip(ip_address: str | IPv4Address | IPv6Address) -> ColumnElement[bool]:
+    """Whether a :class:`User` uses the public IP address, be it for a host or (central NAT)
+    as part of a :class:`UserNetwork`."""
+    return or_(
+        User.hosts.any(Host.ips.any(IP.address == ip_address)),
+        User.networks.any(
+            or_(
+                UserNetwork.public_ipv4 == ip_address,
+                UserNetwork.public_ipv6_prefix.bool_op(">>=")(ip_address),
+            )
+        ),
+    )
 
 
 def user_search_query(
@@ -41,7 +57,7 @@ def user_search_query(
     if mac:
         result = result.join(User.hosts).join(Host.interfaces).filter(Interface.mac == mac)
     if ip_address:
-        result = result.join(User.hosts).join(Host.ips).filter(IP.address == ip_address)
+        result = result.filter(user_has_ip(ip_address))
 
     if property_group_id is not None:
         result = (
@@ -59,8 +75,8 @@ def user_search_query(
 
         if re.match(mac_regex, query):
             result = result.join(User.hosts).join(Host.interfaces).filter(Interface.mac == query)
-        elif re.match(ip_regex, query):
-            result = result.join(User.hosts).join(Host.ips).filter(IP.address == query)
+        elif is_ip_address(query):
+            result = result.filter(user_has_ip(query))
         else:
             result = result.filter(
                 or_(

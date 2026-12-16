@@ -134,12 +134,14 @@ class EditRoomForm(CreateAddressForm):
     number = TextField("Nummer")
     vo_suchname = TextField("VO Nummer", validators=[Optional()], filters=[empty_to_none])
     inhabitable = BooleanField("Bewohnbar", validators=[Optional()])
+    central_nat = BooleanField("Zentrales NAT", validators=[Optional()])
     _order = (
         "building",
         "level",
         "number",
         "vo_suchname",
         "inhabitable",
+        "central_nat",
         *iter_prefixed_field_names(CreateAddressForm, "address_"),
     )
 

@@ -18,6 +18,7 @@ from .finance import *
 from .host import *
 from .mpsk_client import *
 from .logging import *
+from .user_network import *
 from .net import *
 from .port import *
 from .property import *

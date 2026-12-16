@@ -23,13 +23,18 @@ from pycroft.helpers.interval import closed, starting_from
 from pycroft.helpers.user import login_hash
 from pycroft.helpers.utc import DateTimeTz
 from pycroft.lib.facilities import get_room
-from pycroft.lib.host import migrate_host, setup_ipv4_networking
+from pycroft.lib.host import host_delete, migrate_host, setup_ipv4_networking
 from pycroft.lib.logging import log_user_event
 from pycroft.lib.mail import (
     UserCreatedTemplate,
     UserMovedInTemplate,
+    UserMovedOutNewResidentTemplate,
 )
 from pycroft.lib.membership import make_member_of, remove_member_of
+from pycroft.lib.user_network import (
+    ensure_user_network,
+    release_user_networks,
+)
 from pycroft.lib.net import MacExistsException
 from pycroft.lib.task import schedule_user_task
 from pycroft.model import session
@@ -155,12 +160,17 @@ def move_in(
     host_annex: bool = False,
     begin_membership: bool = True,
     when: DateTimeTz | None = None,
+    comment: str | None = None,
 ) -> User | UserTask:
     """Move in a user in a given room and do some initialization.
 
     The user is given a new Host with an interface of the given mac,
     a finance Account, and is made member of important groups.
     Networking is set up.
+
+    If the room uses central NAT, no host is created (``mac`` and ``host_annex``
+    are ignored) and the user gets a network (see :class:`~pycroft.model.user_network.UserNetwork`) instead.
+    Users living in that room so far are moved out, see :func:`_move_out_other_residents`.
 
     Preconditions
     ~~~~~~~~~~~~~
@@ -178,6 +188,7 @@ def move_in(
         annex host to new user
     :param begin_membership: Starts a membership if true
     :param when: The date at which the user should be moved in
+    :param comment: a comment for the log entry
 
     :return: The user object.
     """
@@ -192,6 +203,7 @@ def move_in(
             birthdate=birthdate,
             host_annex=host_annex,
             begin_membership=begin_membership,
+            comment=comment,
         )
         return schedule_user_task(
             task_type=TaskType.USER_MOVE_IN,
@@ -217,11 +229,16 @@ def move_in(
             if not user.member_of(group):
                 make_member_of(user, group, processor, closed(session.utcnow(), None))
 
+    previous_residents: t.Sequence[User] = ()
     if room:
+        if room.central_nat:
+            previous_residents = _move_out_other_residents(room, user, processor)
         user.room = room
         user.address = room.address
 
-        if mac and user.birthdate:
+        if room.central_nat:
+            ensure_user_network(session.session, user, processor)
+        elif mac and user.birthdate:
             interface_existing = Interface.q.filter_by(mac=mac).first()
 
             if interface_existing is not None:
@@ -239,11 +256,18 @@ def move_in(
                 session.session.add(Interface(mac=mac, host=new_host))
                 setup_ipv4_networking(session.session, new_host)
 
-        msg = deferred_gettext("Moved in: {room}").format(room=room.short_name)
+        if comment:
+            msg = deferred_gettext("Moved in: {room}\nComment: {comment}").format(
+                room=room.short_name, comment=comment
+            )
+        else:
+            msg = deferred_gettext("Moved in: {room}").format(room=room.short_name)
     else:
         msg = deferred_gettext("Moved in!")
 
     user_send_mail(user, UserMovedInTemplate(), True)
+    for resident in previous_residents:
+        user_send_mail(resident, UserMovedOutNewResidentTemplate(room=room), soft_fail=True)
 
     log_user_event(
         author=processor,
@@ -265,6 +289,15 @@ def move(
     when: DateTimeTz | None = None,
 ) -> User | UserTask:
     """Moves the user into another room.
+
+    Moving into a central NAT room deletes the user's hosts in the old room and
+    makes sure that a user network is active in the new room.
+    Moving from a central NAT room into a legacy room releases the network in the old room
+    and all reserves.  Moving into a legacy room migrates the hosts.
+    Networks in other rooms are kept, unless the user moves into a room with a network
+    of someone else, which is released (see :func:`.ensure_user_network`).
+    Users living in a central NAT room so far are moved out,
+    see :func:`_move_out_other_residents`.
 
     :param user: The user to be moved.
     :param building_id: The id of the building.
@@ -296,6 +329,10 @@ def move(
 
     assert old_room != new_room, "A User is only allowed to move in a different room!"
 
+    previous_residents: t.Sequence[User] = ()
+    if new_room.central_nat:
+        previous_residents = _move_out_other_residents(new_room, user, processor)
+
     user.room = new_room
     if not had_custom_address:
         user.address = new_room.address
@@ -309,13 +346,51 @@ def move(
 
     log_user_event(author=processor, message=message.format(**args).to_json(), user=user)
 
-    for user_host in user.hosts:
-        if user_host.room == old_room:
-            migrate_host(session.session, user_host, new_room, processor)
+    if new_room.central_nat:
+        _delete_hosts_in_room(user, old_room, processor)
+        ensure_user_network(session.session, user, processor, old_room=old_room)
+    else:
+        if old_room is not None and old_room.central_nat:
+            release_user_networks(session.session, user, processor, room=old_room)
+        for user_host in user.hosts:
+            if user_host.room == old_room:
+                migrate_host(session.session, user_host, new_room, processor)
 
     user_send_mail(user, UserMovedInTemplate(), True)
+    for resident in previous_residents:
+        user_send_mail(resident, UserMovedOutNewResidentTemplate(room=new_room), soft_fail=True)
 
     return user
+
+
+def _move_out_other_residents(room: Room, user: User, processor: User) -> t.Sequence[User]:
+    """Move out everyone but `user` living in the central NAT room `room`.
+
+    A central NAT room has a single I-SID with the network of one user, so only one user can
+    live there.  The previous residents keep their membership (they might just have
+    forgotten to report their move).
+
+    :return: The previous residents.  They should get a mail reminding them to cancel their
+        membership, but only once nothing can fail anymore.
+    """
+    others = session.session.scalars(
+        select(User).where(User.room_id == room.id, User.id != user.id)
+    ).all()
+    for other in others:
+        move_out(
+            other,
+            comment=f"User {user.id} moved into this central NAT room.",
+            processor=processor,
+            when=session.utcnow(),
+            end_membership=False,
+        )
+    return others
+
+
+def _delete_hosts_in_room(user: User, room: Room | None, processor: User) -> None:
+    """Delete the user's (non-switch) hosts located in the given room."""
+    for host in [h for h in user.hosts if not h.switch and h.room == room]:
+        host_delete(host, processor)
 
 
 @with_transaction
@@ -329,6 +404,8 @@ def move_out(
     """Move out a user and may terminate relevant memberships.
 
     The user's room is set to ``None`` and all hosts are deleted.
+    The user network in this room is released; those in other rooms only if the
+    membership ends (like the hosts).
     Memberships in :py:obj:`config.member_group` and
     :py:obj:`config.member_group` are terminated.  A log message is
     created including the number of deleted hosts.
@@ -364,6 +441,8 @@ def move_out(
                 deleted_interfaces.append(interface.mac)
 
             session.session.delete(h)
+
+    release_user_networks(session.session, user, processor, room=user.room, foreign=end_membership)
 
     message = None
 

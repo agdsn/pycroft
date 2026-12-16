@@ -10,7 +10,7 @@ This module defines view functions for /infrastructure
 :copyright: (c) 2012 by AG DSN.
 """
 
-from flask import Blueprint, abort, flash, redirect, render_template, url_for
+from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from flask.typing import ResponseValue
 from flask_login import current_user
 from flask_wtf import FlaskForm as Form
@@ -28,15 +28,29 @@ from pycroft.lib.infrastructure import (
     remove_patch_to_patch_port,
     delete_switch_port,
 )
+from pycroft.lib.user_network import (
+    IPPoolInUseException,
+    IPPoolOverlapException,
+    create_ip_pool,
+    delete_ip_pool,
+    edit_ip_pool,
+    get_ip_pools_with_usage,
+)
 from pycroft.lib.net import get_subnets_with_usage
 from pycroft.lib.host import sort_ports
 from pycroft.model import session
 from pycroft.model.facilities import Room
 from pycroft.model.host import Switch, SwitchPort
+from pycroft.model.user_network import IPPool, IPPoolType
 from pycroft.model.net import VLAN, Subnet
 from pycroft.model.port import PatchPort
 from web.blueprints.access import BlueprintAccess
-from web.blueprints.infrastructure.forms import SwitchForm, SwitchPortForm
+from web.blueprints.infrastructure.forms import (
+    IP_POOL_TYPE_LABELS,
+    IPPoolForm,
+    SwitchForm,
+    SwitchPortForm,
+)
 from web.blueprints.navigation import BlueprintNavigation
 from web.table.table import LinkColResponse, TableResponse, BtnColResponse
 from .tables import (
@@ -48,6 +62,8 @@ from .tables import (
     PortRow,
     VlanRow,
     SubnetRow,
+    IPPoolTable,
+    IPPoolRow,
 )
 
 bp = Blueprint("infrastructure", __name__)
@@ -169,6 +185,10 @@ def switch_show_json(switch_id: int) -> ResponseValue:
                     title=port.patch_port.room.short_name,
                 )
                 if port.patch_port
+                else None,
+                central_nat=bool(port.patch_port and port.patch_port.room.central_nat),
+                isid=port.patch_port.room.isid
+                if port.patch_port and port.patch_port.room.central_nat
                 else None,
                 edit_link=BtnColResponse(
                     href=url_for(
@@ -462,3 +482,174 @@ def vlans_json() -> ResponseValue:
     return TableResponse[VlanRow](
         items=[VlanRow.model_validate(vlan) for vlan in VLAN.q.all()]
     ).model_dump()
+
+
+@bp.route("/ip-pools")
+@nav.navigate("IP-Pools", icon="fa-layer-group")
+def ip_pools() -> ResponseValue:
+    return render_template(
+        "infrastructure/ip_pools_list.html",
+        page_title="IP-Pools",
+        ip_pool_tables=[
+            (
+                pool_type,
+                label,
+                IPPoolTable(
+                    data_url=url_for(".ip_pools_json", type=pool_type), pool_type=pool_type
+                ),
+            )
+            for pool_type, label in IP_POOL_TYPE_LABELS.items()
+        ],
+    )
+
+
+@bp.route("/ip-pools/json")
+def ip_pools_json() -> ResponseValue:
+    pool_type = request.args["type"]
+    return TableResponse[IPPoolRow](
+        items=[
+            IPPoolRow(
+                id=pool.id,
+                prefix=str(pool.prefix),
+                slice_length=f"/{pool.slice_length}",
+                offsets=f"{pool.lower_offset} / {pool.upper_offset}",
+                used=usage.used,
+                usage=f"{usage.used} von {usage.total} ({usage.free} frei)",
+                description=pool.description,
+                edit_link=BtnColResponse(
+                    href=url_for(".ip_pool_edit", pool_id=pool.id),
+                    title="Bearbeiten",
+                    icon="fa-edit",
+                    btn_class="btn-link",
+                ),
+                delete_link=BtnColResponse(
+                    href=url_for(".ip_pool_delete", pool_id=pool.id),
+                    title="Löschen",
+                    icon="fa-trash",
+                    btn_class="btn-link",
+                ),
+            )
+            for pool, usage in get_ip_pools_with_usage(session.session)
+            if pool.type == pool_type
+        ]
+    ).model_dump()
+
+
+def _overlap_message(e: IPPoolOverlapException) -> str:
+    if isinstance(e.other, Subnet):
+        return f"Überschneidet sich mit Subnetz {e.other.address}."
+    return f"Überschneidet sich mit Pool {e.other}."
+
+
+@bp.route("/ip-pool/create", methods=["GET", "POST"])
+@access.require("infrastructure_change")
+def ip_pool_create() -> ResponseValue:
+    form = IPPoolForm()
+    if not form.is_submitted() and request.args.get("type") in IP_POOL_TYPE_LABELS:
+        form.type.data = request.args["type"]
+
+    if form.validate_on_submit():
+        assert form.slice_length.data is not None
+        assert form.lower_offset.data is not None
+        assert form.upper_offset.data is not None
+        try:
+            create_ip_pool(
+                session.session,
+                IPPoolType(form.type.data),
+                form.prefix_network,
+                form.slice_length.data,
+                form.description.data,
+                lower_offset=form.lower_offset.data,
+                upper_offset=form.upper_offset.data,
+            )
+        except IPPoolOverlapException as e:
+            form.network.errors = [*form.network.errors, _overlap_message(e)]
+        else:
+            session.session.commit()
+            flash("Der IP-Pool wurde erfolgreich erstellt.", "success")
+            return redirect(url_for(".ip_pools"))
+
+    form_args = {"form": form, "cancel_to": url_for(".ip_pools")}
+    return render_template("generic_form.html", page_title="IP-Pool erstellen", form_args=form_args)
+
+
+@bp.route("/ip-pool/<int:pool_id>/edit", methods=["GET", "POST"])
+@access.require("infrastructure_change")
+def ip_pool_edit(pool_id: int) -> ResponseValue:
+    if not (pool := session.session.get(IPPool, pool_id)):
+        flash(f"IP-Pool mit ID {pool_id} nicht gefunden!", "error")
+        return redirect(url_for(".ip_pools"))
+
+    form = IPPoolForm(
+        type=pool.type,
+        network=str(pool.prefix),
+        slice_length=pool.slice_length,
+        lower_offset=pool.lower_offset,
+        upper_offset=pool.upper_offset,
+        description=pool.description,
+    )
+    # the type cannot be changed
+    form.type.render_kw = {"disabled": True}
+    if form.is_submitted():
+        form.type.data = pool.type
+
+    if form.validate_on_submit():
+        assert form.slice_length.data is not None
+        assert form.lower_offset.data is not None
+        assert form.upper_offset.data is not None
+        try:
+            edit_ip_pool(
+                session.session,
+                pool,
+                form.prefix_network,
+                form.slice_length.data,
+                form.description.data,
+                lower_offset=form.lower_offset.data,
+                upper_offset=form.upper_offset.data,
+            )
+        except IPPoolInUseException:
+            form.network.errors = [
+                *form.network.errors,
+                "Präfix und Slice-Länge können nur geändert werden, solange nichts vergeben ist.",
+            ]
+        except IPPoolOverlapException as e:
+            form.network.errors = [*form.network.errors, _overlap_message(e)]
+        else:
+            session.session.commit()
+            flash("Der IP-Pool wurde erfolgreich bearbeitet.", "success")
+            return redirect(url_for(".ip_pools"))
+
+    form_args = {"form": form, "cancel_to": url_for(".ip_pools")}
+    return render_template(
+        "generic_form.html", page_title="IP-Pool bearbeiten", form_args=form_args
+    )
+
+
+@bp.route("/ip-pool/<int:pool_id>/delete", methods=["GET", "POST"])
+@access.require("infrastructure_change")
+def ip_pool_delete(pool_id: int) -> ResponseValue:
+    if not (pool := session.session.get(IPPool, pool_id)):
+        flash(f"IP-Pool mit ID {pool_id} nicht gefunden!", "error")
+        return redirect(url_for(".ip_pools"))
+
+    form = Form()
+
+    if form.validate_on_submit():
+        try:
+            delete_ip_pool(session.session, pool)
+        except IPPoolInUseException:
+            flash("Der IP-Pool enthält noch vergebene Adressen.", "error")
+        else:
+            session.session.commit()
+            flash("Der IP-Pool wurde erfolgreich gelöscht.", "success")
+        return redirect(url_for(".ip_pools"))
+
+    form_args = {
+        "form": form,
+        "cancel_to": url_for(".ip_pools"),
+        "submit_text": "Löschen",
+        "actions_offset": 0,
+    }
+    return render_template(
+        "generic_form.html", page_title=f"IP-Pool {pool.prefix} löschen", form_args=form_args
+    )

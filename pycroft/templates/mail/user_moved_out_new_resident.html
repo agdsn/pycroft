@@ -1,0 +1,46 @@
+{% extends "base.html.j2" %}
+{%- import "macros/link.html" as link with context -%}
+{% block body %}
+English version below!
+
+---
+
+Hallo {{ user.name }},
+
+in das Zimmer {{ room.address.street }} {{ room.address.number }} // {{ room.level }}-{{ room.number }},
+das bisher in deinem Mitgliedskonto eingetragen war, ist ein neues Mitglied eingezogen.
+Wir haben dich deshalb automatisch aus diesem Zimmer ausgetragen.
+Dein Netzwerkanschluss in diesem Zimmer ist damit nicht mehr aktiv.
+
+Deine Mitgliedschaft besteht weiterhin und der Mitgliedsbeitrag wird weiterhin fällig.
+Falls du ausgezogen bist und deine AG DSN Mitgliedschaft kündigen möchtest, kannst du das
+jederzeit ohne Angabe von Gründen {{ link.render_link("online auf unserer Website", "https://agdsn.de/sipa/pages/membership/cancel") }} tun.
+
+Falls du weiterhin in diesem Zimmer wohnst oder in ein anderes Zimmer umgezogen bist,
+melde dich bitte beim Support, bspw. als Antwort auf diese E-Mail.
+
+Viele Grüße
+Deine AG DSN
+
+{{ link.render_link_list() }}
+--
+
+Hello {{ user.name }},
+
+a new member has moved into the room {{ room.address.street }} {{ room.address.number }} // {{ room.level }}-{{ room.number }},
+which was registered in your member account so far.
+We have therefore removed this room from your member account.
+Your network connection in this room is no longer active.
+
+Your membership continues and the membership contribution is still due.
+If you have moved out and want to cancel your AG DSN membership, you can do this
+any time without giving reasons {{ link.render_link("online on our website", "https://agdsn.de/sipa/pages/membership/cancel") }}.
+
+If you still live in this room or have moved to another room,
+please contact our support, f.e. as reply to this mail.
+
+Best Regards
+Your AG DSN
+
+{{ link.render_link_list() }}
+{% endblock %}

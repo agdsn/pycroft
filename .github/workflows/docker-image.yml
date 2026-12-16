@@ -120,8 +120,6 @@ jobs:
           git submodule foreach --recursive 'git fetch --force --tags --prune --unshallow || true'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-        with:
-          version: v0.10.0
       - name: Fix permissions
         run: sudo chmod -R a+rw .
       - name: print buildx definition
@@ -153,8 +151,6 @@ jobs:
           git submodule foreach --recursive 'git fetch --force --tags --prune --unshallow || true'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-        with:
-          version: v0.10.0
       - name: Fix permissions
         run: sudo chmod -R a+rw .
       - name: print buildx definition

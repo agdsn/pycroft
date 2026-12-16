@@ -38,6 +38,8 @@ from pycroft.lib.facilities import (
     get_overcrowded_rooms,
     create_room,
     edit_room,
+    get_central_nat_user,
+    set_central_nat,
     RoomAlreadyExistsException,
     suggest_room_address_data,
 )
@@ -62,6 +64,7 @@ from web.blueprints.facilities.forms import (
 )
 from web.blueprints.helpers.log import format_room_log_entry
 from web.blueprints.helpers.user import user_button
+from web.blueprints.infrastructure.tables import no_inf_change
 from web.blueprints.navigation import BlueprintNavigation
 from web.table.table import TableResponse, LinkColResponse, BtnColResponse, date_format
 from .address import get_address_entity, address_entity_search_query
@@ -232,6 +235,28 @@ def room_create() -> ResponseReturnValue:
     return redirect(url_for(".room_show", room_id=room.id))
 
 
+def central_nat_notice(room: Room) -> str | None:
+    """What happens if central NAT is switched on or off in the room"""
+    if room.central_nat:
+        if (network := room.user_network) is None:
+            return None
+        return (
+            f"Wird zentrales NAT ausgeschaltet, wird das Netz {network.public_ipv4}"
+            f" von {network.user.name} gelöscht."
+        )
+    try:
+        user, hosts = get_central_nat_user(room)
+    except PycroftException:
+        return None  # reported when trying to switch it on
+    if user is None:
+        return None
+    notice = f"Wird zentrales NAT eingeschaltet, bekommt {user.name} in diesem Raum ein Netz."
+    if hosts:
+        names = ", ".join(h.name or "<unbenannt>" for h in hosts)
+        notice += f" Diese Hosts werden dabei gelöscht: {names}."
+    return notice
+
+
 @bp.route("/room/<int:room_id>/create", methods=["GET", "POST"])
 @access.require("facilities_change")
 def room_edit(room_id: int) -> ResponseReturnValue:
@@ -243,6 +268,7 @@ def room_edit(room_id: int) -> ResponseReturnValue:
         number=room.number,
         inhabitable=room.inhabitable,
         vo_suchname=room.swdd_vo_suchname,
+        central_nat=room.central_nat,
     )
 
     def default_response() -> ResponseReturnValue:
@@ -254,6 +280,8 @@ def room_edit(room_id: int) -> ResponseReturnValue:
                 ).format(len(users), ", ".join(u.name for u in users)),
                 "info",
             )
+        if notice := central_nat_notice(room):
+            flash(notice, "info")
 
         return render_template(
             "generic_form.html",
@@ -269,6 +297,10 @@ def room_edit(room_id: int) -> ResponseReturnValue:
         return default_response()
 
     if not form.validate():
+        return default_response()
+
+    if form.central_nat.data != room.central_nat and no_inf_change():
+        flash("Zentrales NAT ist nur mit dem Recht „infrastructure_change“ änderbar.", "error")
         return default_response()
 
     sess = session.session
@@ -294,6 +326,7 @@ def room_edit(room_id: int) -> ResponseReturnValue:
             address=address,
             processor=current_user,
         )
+        set_central_nat(room, form.central_nat.data, current_user)
 
     sess.commit()
     flash(f"Der Raum {room.short_name} wurde erfolgreich bearbeitet.", "success")

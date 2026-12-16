@@ -100,7 +100,9 @@ class PortTable(BootstrapTable):
 
     switchport_name = Column("Name", width=2, col_args={"data-sorter": "table.sortPort"})
     patchport_name = Column("→ Patchport", width=2, col_args={"data-sorter": "table.sortPatchPort"})
-    room = LinkColumn("→ Raum", width=10)
+    room = LinkColumn("→ Raum", width=8)
+    central_nat = Column("Zentrales NAT", width=1, formatter="table.booleanFormatter", escape=False)
+    isid = Column("I-SID", width=1)
     edit_link = BtnColumn("Editieren", hide_if=no_inf_change)
     delete_link = BtnColumn("Löschen", hide_if=no_inf_change)
 
@@ -125,5 +127,45 @@ class PortRow(BaseModel):
     switchport_name: str
     patchport_name: str | None = None
     room: LinkColResponse | None = None
+    central_nat: bool
+    isid: int | None = None
+    edit_link: BtnColResponse
+    delete_link: BtnColResponse
+
+
+class IPPoolTable(BootstrapTable):
+    """The pools of one type (one table per tab on the IP pool page)."""
+
+    @t.override
+    def __init__(self, *, pool_type: str, **kw: t.Any) -> None:  # ty: ignore[invalid-method-override]
+        super().__init__(**kw)
+        self.pool_type = pool_type
+
+    id = Column("#")
+    prefix = Column("Präfix")
+    slice_length = Column("Slice")
+    offsets = Column("Reserviert (Anfang / Ende)")
+    usage = Column("Belegt", col_args={"data-sort-name": "used"})
+    description = Column("Beschreibung")
+    edit_link = BtnColumn("Editieren", width=1, hide_if=no_inf_change)
+    delete_link = BtnColumn("Löschen", width=1, hide_if=no_inf_change)
+
+    @property
+    @t.override
+    def toolbar(self) -> HasDunderStr | None:
+        if no_inf_change():
+            return None
+
+        return button_toolbar("IP-Pool", url_for(".ip_pool_create", type=self.pool_type))
+
+
+class IPPoolRow(BaseModel):
+    id: int
+    prefix: str
+    slice_length: str
+    offsets: str
+    used: int  # the sort name
+    usage: str
+    description: str | None = None
     edit_link: BtnColResponse
     delete_link: BtnColResponse

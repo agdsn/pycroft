@@ -77,6 +77,7 @@ class TestUserMoveIn:
             mac=test_mac,
             processor=processing_user,
             when=utcnow + timedelta(days=1),
+            comment="ticket#4711",
         )
         assert (task := Task.q.first()) is not None
         assert task.parameters == UserMoveInParams(
@@ -84,11 +85,31 @@ class TestUserMoveIn:
             level=1,
             room_number="1",
             mac=test_mac,
+            comment="ticket#4711",
         )
         assert not mail_capture
 
+    def test_comment_is_logged(self, session, user, room, processor, mail_capture):
+        lib_user.move_in(
+            user, room.building.id, 1, "1", mac=None, processor=processor, comment="ticket#4711"
+        )
+        session.refresh(user)
+        assert_one([e for e in user.log_entries if "ticket#4711" in e.message])
+
 
 class TestMoveInImpl:
+    def test_comment_is_logged(self, session, user, room, mail_capture):
+        params = {
+            "level": room.level,
+            "building_id": room.building_id,
+            "room_number": room.number,
+            "comment": "ticket#4711",
+        }
+        task = create_task_and_execute(TaskType.USER_MOVE_IN, user, params)
+        assert_successful_move_in_execution(task, room)
+        session.refresh(user)
+        assert_one([e for e in user.log_entries if "ticket#4711" in e.message])
+
     def test_successful_move_in_execution_without_mac(self, session, user, room, mail_capture):
         task = create_task_and_execute(
             TaskType.USER_MOVE_IN,

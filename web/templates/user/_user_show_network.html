@@ -1,0 +1,71 @@
+{#def
+from pycroft.model.user import User
+
+user: User
+#}
+{#
+ Copyright (c) 2026 The Pycroft Authors. See the AUTHORS file.
+ This file is part of the Pycroft project and licensed under the terms of
+ the Apache License, Version 2.0. See the LICENSE file for details.
+#}
+
+{% set can_change = current_user is privileged_for('hosts_change') %}
+<div class="alert alert-info mt-3" role="alert">
+  <span class="badge bg-info text-dark me-1">Neu</span>
+  <strong>Zentrales NAT</strong> ist eine neue Funktion und noch in Erprobung.
+  Nutzer in Räumen mit zentralem NAT haben keine Hosts, sondern eigene Netze:
+  je eine öffentliche IPv4-Adresse, ein öffentliches IPv6-Präfix und ein privates IPv4-Präfix.
+</div>
+{% if user.networks %}
+  <table class="table table-sm table-striped">
+    <thead>
+      <tr>
+        <th>Raum</th>
+        <th>I-SID</th>
+        <th title="Äußeres:inneres VLAN">QinQ</th>
+        <th>Öffentliche IPv4-Adresse</th>
+        <th>Öffentliches IPv6-Präfix</th>
+        <th>Privates IPv4-Präfix</th>
+        {% if can_change %}<th></th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for network in user.networks %}
+        <tr>
+          <td>
+            {% if network.room %}
+              <a href="{{ url_for('facilities.room_show', room_id=network.room.id) }}">{{ network.room.short_name }}</a>
+              {% if network.room == user.room %}
+                <span class="fa fa-home ms-1" role="img" title="Aktueller Raum des Nutzers" aria-label="Aktueller Raum des Nutzers"></span>
+              {% endif %}
+            {% else %}
+              <span class="text-muted">Kein Raum (Reserve)</span>
+            {% endif %}
+          </td>
+          <td>{% if network.room %}<code>{{ network.room.isid }}</code>{% endif %}</td>
+          <td>{% if network.room %}<code>{{ network.room.qinq_outer }}:{{ network.room.qinq_inner }}</code>{% endif %}</td>
+          <td><code>{{ network.public_ipv4 }}</code></td>
+          <td><code>{{ network.public_ipv6_prefix }}</code></td>
+          <td><code>{{ network.private_ipv4_prefix }}</code></td>
+          {% if can_change %}
+            <td class="text-end">
+              <a class="btn btn-primary btn-sm" href="{{ url_for('user.user_network_edit', user_id=user.id, network_id=network.id) }}">
+                <span class="fa fa-edit"></span> Bearbeiten
+              </a>
+              <a class="btn btn-danger btn-sm" href="{{ url_for('user.user_network_delete', user_id=user.id, network_id=network.id) }}">
+                <span class="fa fa-trash"></span> Löschen
+              </a>
+            </td>
+          {% endif %}
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="text-muted">Kein Nutzernetz zugewiesen.</p>
+{% endif %}
+{% if can_change %}
+  <a class="btn btn-primary btn-sm" href="{{ url_for('user.user_network_create', user_id=user.id) }}">
+    <span class="fa fa-plus"></span> Hinzufügen
+  </a>
+{% endif %}

@@ -9,7 +9,9 @@ from flask import flash, abort, make_response
 from flask.typing import ResponseReturnValue
 
 from pycroft.exc import PycroftException
+from pycroft.lib.facilities import CentralNatRoomHostsException, CentralNatRoomResidentsException
 from pycroft.lib.net import MacExistsException, SubnetFullException
+from pycroft.lib.user_network import CentralNatRoomException, IPPoolExhaustedException
 from pycroft.model.host import MulticastFlagException
 from pycroft.model.types import InvalidMACAddressException
 
@@ -118,6 +120,17 @@ def exception_flash_message(e: PycroftException) -> str:
             return "Die MAC-Adresse enthält ein aktives Multicast-Bit."
         case InvalidMACAddressException():
             return "Die MAC-Adresse ist ungültig."
+        case CentralNatRoomException():
+            return "Räume mit zentralem NAT können keine Hosts enthalten."
+        case CentralNatRoomResidentsException():
+            return "Zentrales NAT ist nur in Räumen mit höchstens einem Bewohner möglich."
+        case CentralNatRoomHostsException(hosts=hosts):
+            names = ", ".join(f"{h.name or '<unbenannt>'} ({h.owner.name})" for h in hosts)
+            return (
+                f"Zentrales NAT ist nicht möglich, weil hier Hosts anderer Nutzer stehen: {names}."
+            )
+        case IPPoolExhaustedException(pool_type=pool_type):
+            return f"In den IP-Pools vom Typ {pool_type} ist kein Block mehr frei."
         case _:
             logger.warning("No flash message known for exception type %s", type(e), exc_info=True)
             return f"Es ist ein Fehler aufgetreten: {e}"
