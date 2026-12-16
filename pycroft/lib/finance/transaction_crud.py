@@ -208,7 +208,16 @@ def process_transactions(
 
     for transaction in statement:
         iban: str = transaction.data.get("applicant_iban") or ""
-        bic: str = transaction.data.get("applicant_bin") or ""
+        camt_bic: str = (
+            transaction.data.get(
+                "EntryDetails.TransactionDetails.RelatedAgents.CreditorAgent.FinancialInstitutionIdentification.BICFI"
+            )
+            if transaction.data["amount"].amount < 0
+            else transaction.data.get(
+                "EntryDetails.TransactionDetails.RelatedAgents.DebtorAgent.FinancialInstitutionIdentification.BICFI"
+            )
+        )
+        bic: str = transaction.data.get("applicant_bin") or camt_bic or ""
         other_name: str = transaction.data.get("applicant_name") or ""
         purpose = transaction.data.get("purpose") or ""
         if (
