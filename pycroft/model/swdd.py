@@ -9,7 +9,7 @@ from datetime import date
 
 from enum import Enum
 
-from sqlalchemy import text, select, ForeignKey
+from sqlalchemy import BigInteger, text, select, ForeignKey
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 
 from pycroft.model.base import ModelBase
@@ -72,7 +72,7 @@ class Tenancy(ModelBase):
     __table_args__ = {"info": dict(is_view=True)}
 
     persvv_id: Mapped[int] = mapped_column(primary_key=True)
-    person_id: Mapped[int | None]
+    person_id: Mapped[int | None] = mapped_column(BigInteger)
     user: Mapped[User | None] = relationship(
         primaryjoin="foreign(Tenancy.person_id) == User.swdd_person_id",
         uselist=False,
