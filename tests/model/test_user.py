@@ -4,10 +4,13 @@
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import BigInteger
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
 
 from pycroft.helpers.interval import single, starting_from
 from pycroft.helpers.user import generate_password, hash_password
-from pycroft.model.user import IllegalLoginError, Membership, User
+from pycroft.model.user import IllegalLoginError, Membership, PreMember, User
 from pycroft.model.unix_account import UnixAccount
 from tests import factories
 
@@ -423,12 +426,6 @@ class TestUserAddress:
 
 class Test_SwddPersonIdColumn:
     def test_swdd_person_id_is_bigint(self):
-        from sqlalchemy import BigInteger
-        from sqlalchemy.dialects import postgresql
-        from sqlalchemy.schema import CreateTable
-
-        from pycroft.model.user import PreMember, User
-
         for model in (User, PreMember):
             column = model.__table__.c.swdd_person_id
             assert isinstance(column.type, BigInteger)
@@ -437,8 +434,6 @@ class Test_SwddPersonIdColumn:
             assert str(column.type.compile(dialect=postgresql.dialect())) == "BIGINT"
 
     def test_big_person_id_fits(self):
-        from pycroft.model.user import User
-
         column_type = User.__table__.c.swdd_person_id.type
         value = 3340001361
         assert column_type.python_type is int
