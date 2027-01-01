@@ -20,6 +20,7 @@ from datetime import timedelta, date, datetime
 
 from flask_login import UserMixin
 from sqlalchemy import (
+    BigInteger,
     ForeignKey,
     String,
     LargeBinary,
@@ -118,8 +119,9 @@ class BaseUser(IntegerIdModel):
     email_confirmation_key: Mapped[str | None]
     birthdate: Mapped[date | None]
 
-    # ForeignKey to Tenancy.person_id / swdd_vv.person_id, but cannot reference view
-    swdd_person_id: Mapped[int | None]
+    # ForeignKey to Tenancy.person_id / swdd_vv.person_id, but cannot reference view.
+    # Person ids from SWDD can exceed the 32-bit integer range.
+    swdd_person_id: Mapped[int | None] = mapped_column(BigInteger)
 
     # many to one from User to Room
     room_id: Mapped[room_fk | None]
